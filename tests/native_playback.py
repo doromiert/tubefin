@@ -40,7 +40,8 @@ timed_method(MpvGLArea, "_render")
 Gtk.init()
 window = Gtk.Window(default_width=600, default_height=400, title="TubeFin Playback Regression")
 errors = []
-player = MpvPlayer(lambda: None, errors.append)
+player = MpvPlayer(lambda: None, errors.append,
+                   scaling_mode=os.environ.get("TUBEFIN_SCALING", "default"))
 window.set_child(player)
 window.present()
 loop = GLib.MainLoop()

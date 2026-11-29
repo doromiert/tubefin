@@ -22,6 +22,11 @@
     <name>TubeFin contributors</name>
   </developer>
   <releases>
+    <release version="1.7.5" date="2026-11-29">
+      <description>
+        <p>Adds continuous recommendations with a three-screen card window, guarded pull-to-refresh, cancellable Home reload with Ctrl+R, and saved Default or Nearest Neighbor video scaling.</p>
+      </description>
+    </release>
     <release version="1.7.4" date="2026-11-25">
       <description>
         <p>Keeps playback settings open when dismissing a picker and aligns subtitle offset controls with the other settings.</p>

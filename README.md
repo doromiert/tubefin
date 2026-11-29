@@ -115,6 +115,16 @@ positions exist, the toast offers the furthest one. Playback starts at the begin
 unless you choose Resume. Videos are automatically
 marked fully watched only at their end.
 
+### Home recommendations and reload
+
+Signed-in Home follows one continuous YouTube continuation chain. The visible
+screen and one screen above and below retain live cards; older item metadata is
+kept so scrolling back restores the same recommendations. Extra pages prefetch
+as you approach the loaded end. Reaching the top during an upward gesture does
+not refresh Home: stop, then scroll upward again. Ctrl+R and the Home refresh
+button reload immediately with a Cancel toast. The current feed and position
+remain until the replacement is ready; cancellation discards late results.
+
 ### Resolution and HDR
 
 Automatic quality uses the physical pixel height of the monitor containing the
@@ -124,6 +134,10 @@ account metadata with public adaptive streams, so account-client restrictions do
 not hide working 4K/HDR choices for public videos. Every available resolution
 remains selectable manually, including 4K and 8K. Separate video and original-audio
 streams are played together; HDR variants are labelled in the quality menu.
+
+Playback settings offer Default and Nearest Neighbor video scaling. Default
+restores mpv's original filters; Nearest Neighbor uses nearest-pixel sampling for
+upscaling, downscaling and chroma. The selection persists between launches.
 
 The Nix package includes an application-local GTK 4.22 backport that keeps windows,
 menus and controls sRGB/8-bit while explicitly PQ/HLG-tagged video uses an independent

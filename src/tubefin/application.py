@@ -67,6 +67,7 @@ from tubefin.sync import RoomState, SyncTubeClient  # noqa: E402
 from tubefin.widgets import (  # noqa: E402
     MediaCard,
     MediaGrid,
+    RecommendationShelf,
     SectionShelf,
     ThumbnailLoader,
     icon_label,
@@ -290,6 +291,15 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.home_section_widgets: dict[str, SectionShelf] = {}
         self.home_pull_distance = 0.0
         self.home_pull_refreshing = False
+        self.home_last_scroll = 0.0
+        self.home_previous_scroll_value = 0.0
+        self.home_top_blocked = False
+        self.home_scroll_active = False
+        self.home_reload_serial = 0
+        self.home_reload_feed = None
+        self.home_reload_toast = None
+        self.recommendation_feed = None
+        self.home_window_update_pending = False
         self.player_settings = self.config.load_player_settings()
         self.sync_settings = self.config.load_sync_settings()
         self.youtube_sync_settings = self.config.load_youtube_sync_settings()
@@ -772,6 +782,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.home_scroller = scroller
         scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroller.get_vadjustment().connect("value-changed", self._home_scroll_changed)
+        scroller.get_vadjustment().connect("changed", self._home_scroll_changed)
+        self.home_view_size = (0, 0)
+        scroller.add_tick_callback(self._home_size_tick)
         clamp = Adw.Clamp(maximum_size=2400, tightening_threshold=1600)
         clamp.set_margin_top(18)
         clamp.set_margin_bottom(36)
@@ -798,6 +811,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
             Gtk.EventControllerScrollFlags.VERTICAL
         )
         scroll_controller.connect("scroll", self._home_overscroll)
+        scroll_controller.connect("scroll-begin", self._home_scroll_begin)
+        scroll_controller.connect("scroll-end", self._home_scroll_end)
         scroller.add_controller(scroll_controller)
         pull_gesture = Gtk.GestureDrag()
         pull_gesture.set_touch_only(True)
@@ -1975,6 +1990,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
             on_seek_feedback=self._show_seek_feedback,
             on_controls_visibility=self._set_fullscreen_chrome_visible,
             buffer_seconds=int(self.player_settings["buffer_seconds"]),
+            scaling_mode=str(self.player_settings["scaling_mode"]),
+            on_scaling_changed=lambda mode: self.config.save_player_settings(scaling_mode=mode),
             on_buffer_changed=lambda seconds: self.config.save_player_settings(
                 buffer_seconds=seconds
             ),
@@ -3500,17 +3517,83 @@ class TubeFinWindow(Adw.ApplicationWindow):
             child = following
 
     def _refresh_home(self, *, pulled: bool = False) -> None:
+        if self.home_pull_refreshing:
+            return
+        self.home_reload_serial += 1
+        serial = self.home_reload_serial
+        self.home_pull_refreshing = True
+        self.home_top_blocked = True
+        self.home_last_scroll = time.monotonic()
+        self.home_pull_label.set_label("Reloading…")
+        self.home_pull_spinner.start()
+        self.home_pull_revealer.set_reveal_child(True)
+        toast = Adw.Toast(title="Reloading Home…", button_label="Cancel", timeout=0)
+        toast.connect("button-clicked", lambda *_: self._cancel_home_reload())
+        self.home_reload_toast = toast
+        self.toast_overlay.add_toast(toast)
+        feed = self.youtube.recommendation_feed() if self.youtube_browser_session else None
+        self.home_reload_feed = feed
+        run_async(
+            lambda: feed.read_page() if feed else None,
+            lambda page: self._home_reload_ready(serial, feed, page),
+            lambda error: self._home_reload_error(serial, error),
+        )
+
+    def _cancel_home_reload(self) -> None:
+        self.home_reload_serial += 1
+        if self.home_reload_feed:
+            self.home_reload_feed.cancel()
+        self.home_reload_feed = None
+        self._end_home_reload()
+        self._home_scroll_changed(self.home_scroller.get_vadjustment())
+
+    def _end_home_reload(self) -> None:
+        if self.home_reload_toast:
+            self.home_reload_toast.dismiss()
+            self.home_reload_toast = None
+        self._finish_home_pull_refresh()
+
+    def _home_reload_ready(self, serial, feed, page) -> bool:
+        if serial != self.home_reload_serial:
+            return GLib.SOURCE_REMOVE
+        self.home_reload_feed = None
+        self._end_home_reload()
+        self._load_home_sections(refresh_channel_feeds=True, ready_feed=feed, ready_page=page)
         self.home_scroller.get_vadjustment().set_value(0)
-        self._load_home_sections(refresh_channel_feeds=True)
         self._sync_online_subscriptions()
         self._sync_online_history()
-        if not pulled:
-            self.toast_overlay.add_toast(Adw.Toast(title="Refreshing Home"))
+        return GLib.SOURCE_REMOVE
 
-    def _home_overscroll(
-        self, _controller: Gtk.EventControllerScroll, _dx: float, dy: float
-    ) -> bool:
-        if self.home_scroller.get_vadjustment().get_value() > 0.5 or dy >= 0:
+    def _home_reload_error(self, serial: int, error: Exception) -> bool:
+        if serial == self.home_reload_serial:
+            self._cancel_home_reload()
+            self.toast_overlay.add_toast(Adw.Toast(title=f"Could not reload Home: {error}"))
+        return GLib.SOURCE_REMOVE
+
+    def _home_scroll_begin(self, _controller) -> None:
+        self.home_scroll_active = True
+        self.home_top_blocked = self.home_scroller.get_vadjustment().get_value() > 0.5
+        self.home_pull_distance = 0.0
+
+    def _home_scroll_end(self, _controller) -> None:
+        self.home_scroll_active = False
+        if not self.home_pull_refreshing:
+            self.home_pull_revealer.set_reveal_child(False)
+        self.home_pull_distance = 0.0
+
+    def _home_overscroll(self, _controller, _dx: float, dy: float) -> bool:
+        now = time.monotonic()
+        stopped = now - self.home_last_scroll >= 0.35
+        self.home_last_scroll = now
+        if self.home_scroller.get_vadjustment().get_value() > 0.5:
+            self.home_top_blocked = True
+            self.home_pull_distance = 0.0
+            return False
+        if self.home_top_blocked:
+            if self.home_scroll_active or not stopped:
+                return False
+            self.home_top_blocked = False
+        if dy >= 0 or self.home_pull_refreshing:
             self.home_pull_distance = 0.0
             return False
         self.home_pull_distance += min(28.0, abs(dy) * 18.0)
@@ -3550,15 +3633,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.home_pull_revealer.set_reveal_child(True)
 
     def _trigger_home_pull_refresh(self) -> None:
-        if self.home_pull_refreshing:
-            return
-        self.home_pull_refreshing = True
         self.home_pull_distance = 0.0
-        self.home_pull_label.set_label("Refreshing…")
-        self.home_pull_spinner.start()
-        self.home_pull_revealer.set_reveal_child(True)
         self._refresh_home(pulled=True)
-        GLib.timeout_add(900, self._finish_home_pull_refresh)
 
     def _finish_home_pull_refresh(self) -> bool:
         self.home_pull_spinner.stop()
@@ -3579,7 +3655,13 @@ class TubeFinWindow(Adw.ApplicationWindow):
             if shelf:
                 self.home_sections.append(shelf)
 
-    def _load_home_sections(self, *, refresh_channel_feeds: bool = False) -> None:
+    def _load_home_sections(self, *, refresh_channel_feeds: bool = False,
+                            ready_feed=None, ready_page=None) -> None:
+        if self.home_pull_refreshing:
+            self._cancel_home_reload()
+        if self.recommendation_feed:
+            self.recommendation_feed.cancel()
+        self.recommendation_feed = ready_feed
         self._clear_box(self.home_sections)
         self.home_section_widgets = {}
         self.recommendation_generation += 1
@@ -3652,7 +3734,12 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 self._append_jellyfin_home,
                 lambda _error: None,
             )
-        if self.active_oauth_account and not self._jellyfin_syncplay_active():
+        if self.youtube_browser_session and not self._jellyfin_syncplay_active():
+            if ready_page is not None:
+                self._recommendations_loaded(self.recommendation_generation, *ready_page)
+            else:
+                self._load_more_recommendations()
+        elif self.active_oauth_account and not self._jellyfin_syncplay_active():
             run_async(
                 lambda: self._account_feed_items("history"),
                 lambda items: self._append_home_section(
@@ -3661,8 +3748,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 ),
                 lambda _error: None,
             )
-        elif self.youtube_browser_session and not self._jellyfin_syncplay_active():
-            self._load_more_recommendations()
         elif not self._jellyfin_syncplay_active():
             channels = self.history.recent_channels(3)
             if channels:
@@ -3761,39 +3846,67 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 videos.append(replace(item, subtitle=subtitle, payload=payload))
         return videos
 
-    def _home_scroll_changed(self, adjustment: Gtk.Adjustment) -> None:
-        if (
-            adjustment.get_value() + adjustment.get_page_size()
-            >= adjustment.get_upper() - 1400
+    def _home_size_tick(self, scroller, _clock) -> bool:
+        shelf = self.recommendation_shelf
+        content_width = shelf.content_box.get_width() if shelf else 0
+        size = (scroller.get_width(), scroller.get_height(), content_width)
+        if size != self.home_view_size:
+            self.home_view_size = size
+            self._home_scroll_changed(scroller.get_vadjustment())
+        return GLib.SOURCE_CONTINUE
+
+    def _home_scroll_changed(self, _adjustment: Gtk.Adjustment) -> None:
+        value = _adjustment.get_value()
+        if value > 0.5:
+            self.home_top_blocked = True
+        elif self.home_previous_scroll_value > 0.5:
+            self.home_top_blocked = True
+            self.home_last_scroll = time.monotonic()
+        self.home_previous_scroll_value = value
+        if not self.home_window_update_pending:
+            self.home_window_update_pending = True
+            GLib.idle_add(self._update_recommendation_window)
+
+    def _update_recommendation_window(self) -> bool:
+        self.home_window_update_pending = False
+        if isinstance(self.recommendation_shelf, RecommendationShelf):
+            if not self.recommendation_shelf.revealer.get_reveal_child():
+                return GLib.SOURCE_REMOVE
+            self.recommendation_shelf.update_window(self.home_scroller)
+        adjustment = self.home_scroller.get_vadjustment()
+        if adjustment.get_page_size() > 0 and (
+            adjustment.get_value() + 2 * adjustment.get_page_size() >= adjustment.get_upper()
         ):
             self._load_more_recommendations()
+        return GLib.SOURCE_REMOVE
 
     def _load_more_recommendations(self) -> None:
         if (
             not self.youtube_browser_session
             or self._jellyfin_syncplay_active()
             or self.recommendation_loading
+            or self.home_pull_refreshing
             or self.recommendation_exhausted
         ):
             return
         self.recommendation_loading = True
         self.recommendation_spinner.start()
         self.recommendation_loading_row.set_visible(True)
-        start = self.recommendation_next
+        if self.recommendation_feed is None:
+            self.recommendation_feed = self.youtube.recommendation_feed()
+        feed = self.recommendation_feed
         generation = self.recommendation_generation
-        page_size = 36
         run_async(
-            lambda: self.youtube.personal_feed_page("home", start, page_size),
-            lambda items: self._recommendations_loaded(generation, start, page_size, items),
+            feed.read_page,
+            lambda page: self._recommendations_loaded(generation, *page),
             lambda error: self._recommendations_error(generation, error),
         )
 
     def _recommendations_loaded(
         self,
         generation: int,
-        start: int,
-        page_size: int,
         items: list[MediaItem],
+        exhausted: bool,
     ) -> bool:
         if generation != self.recommendation_generation:
             return GLib.SOURCE_REMOVE
@@ -3801,23 +3914,17 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.recommendation_spinner.stop()
         self.recommendation_loading_row.set_visible(False)
         existing = {item.id for item in self.recommendation_items}
-        fresh = [
-            replace(item, payload={**item.payload, "recommendation": True})
-            for item in items
-            if item.id
-            and item.id not in existing
-            and not self._is_marked_watched(item)
-        ]
-        if not fresh:
-            self.recommendation_exhausted = True
-            return GLib.SOURCE_REMOVE
+        fresh = []
+        for item in items:
+            if item.id and item.id not in existing and not self._is_marked_watched(item):
+                existing.add(item.id)
+                fresh.append(replace(item, payload={**item.payload, "recommendation": True}))
         self.recommendation_items.extend(fresh)
-        self.recommendation_next = start + len(items)
-        self.recommendation_exhausted = len(items) < page_size
+        self.recommendation_exhausted = exhausted
         if self.recommendation_shelf:
             self.recommendation_shelf.append_items(fresh)
         else:
-            self.recommendation_shelf = SectionShelf(
+            self.recommendation_shelf = RecommendationShelf(
                 MediaSection("Recommended · YouTube", fresh),
                 self.thumbnails,
                 self._activate_item,
@@ -3834,6 +3941,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 on_preview=self._prebuffer_item,
             )
             self._set_home_section("recommendations", self.recommendation_shelf)
+        self._home_scroll_changed(self.home_scroller.get_vadjustment())
         return GLib.SOURCE_REMOVE
 
     def _recommendations_error(self, generation: int, error: Exception) -> bool:
@@ -3841,8 +3949,12 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.recommendation_loading = False
             self.recommendation_spinner.stop()
             self.recommendation_loading_row.set_visible(False)
-            if not self.recommendation_items:
-                self.toast_overlay.add_toast(Adw.Toast(title=f"Recommendations: {error}"))
+            self.recommendation_exhausted = True
+            toast = Adw.Toast(
+                title=f"Could not load recommendations: {error}", button_label="Retry"
+            )
+            toast.connect("button-clicked", lambda *_: self._refresh_home())
+            self.toast_overlay.add_toast(toast)
         return GLib.SOURCE_REMOVE
 
     def _dismiss_recommendation(self, item: MediaItem) -> None:
@@ -3851,6 +3963,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         ]
         if self.recommendation_shelf:
             self.recommendation_shelf.remove_item(item.id)
+            self._home_scroll_changed(self.home_scroller.get_vadjustment())
         run_async(
             lambda: self.youtube.dismiss_recommendation(item.id),
             lambda _result: self.toast_overlay.add_toast(
@@ -9260,6 +9373,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         )
 
     def _close_player(self, *_args: object) -> bool:
+        self._cancel_home_reload()
+        if self.recommendation_feed:
+            self.recommendation_feed.cancel()
         self.mpris.close()
         self.prebuffer.close()
         sync_client = self.sync_client
@@ -11442,6 +11558,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         shortcuts = Gtk.ShortcutsWindow(transient_for=self, modal=True)
         section = Gtk.ShortcutsSection(section_name="general", title="General")
         group = Gtk.ShortcutsGroup(title="Navigation")
+        group.add_shortcut(Gtk.ShortcutsShortcut(title="Reload Home", accelerator="<Control>R"))
         group.add_shortcut(Gtk.ShortcutsShortcut(title="Focus search", accelerator="<Control>F"))
         group.add_shortcut(Gtk.ShortcutsShortcut(title="Leave player", accelerator="Escape"))
         group.add_shortcut(Gtk.ShortcutsShortcut(title="Fullscreen", accelerator="f"))
@@ -11471,7 +11588,13 @@ class TubeFinApplication(Adw.Application):
         self._load_css()
         self._add_action("about", self._show_about)
         self._add_action("quit", lambda *_: self.quit())
+        self._add_action("reload", self._reload_home)
+        self.set_accels_for_action("app.reload", ["<Control>r"])
         self.set_accels_for_action("app.quit", ["<Control>q"])
+
+    def _reload_home(self, *_args: object) -> None:
+        if self.window and self.window._visible_page_name() == "home":
+            self.window._refresh_home()
 
     def do_activate(self) -> None:
         display = Gdk.Display.get_default()

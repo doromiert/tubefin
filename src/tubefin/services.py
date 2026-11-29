@@ -569,6 +569,9 @@ class YouTubeService:
                 time.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise last_error or ServiceError("YouTube sign-in was not detected.")
 
+    def recommendation_feed(self) -> RecommendationFeed:
+        return RecommendationFeed(self)
+
     def personal_feed(self, feed: str, limit: int = 24) -> list[MediaItem]:
         return self.personal_feed_page(feed, 1, limit)
 
@@ -3338,3 +3341,65 @@ class SeerrService:
             raise ServiceError(f"Could not reach Seerr at {self.base_url}.") from error
         except json.JSONDecodeError as error:
             raise ServiceError("Seerr returned an unexpected response.") from error
+
+
+class RecommendationFeed:
+    """One lazy extraction keeps YouTube's continuation chain stable across pages."""
+
+    def __init__(self, service: YouTubeService) -> None:
+        self.service = service
+        self.cancelled = threading.Event()
+        self.lock = threading.Lock()
+        self.entries = self._entries()
+        self.exhausted = False
+
+    def _entries(self) -> Iterator[MediaItem]:
+        cookie_path = self.service._export_browser_cookies()
+        try:
+            from yt_dlp import YoutubeDL
+            with YoutubeDL({
+                "cookiefile": cookie_path, "extract_flat": True,
+                "lazy_playlist": True, "quiet": True, "no_warnings": True,
+                "socket_timeout": 10, "retries": 1, "extractor_retries": 1,
+            }) as client:
+                data = client.extract_info(self.service.PERSONAL_FEEDS["home"],
+                                           download=False, process=False)
+                for _ in range(5):
+                    if data.get("_type") not in {"url", "url_transparent"}:
+                        break
+                    if self.cancelled.is_set():
+                        return
+                    data = client.extract_info(data["url"], download=False, process=False,
+                                               ie_key=data.get("ie_key"))
+                if data.get("_type") in {"url", "url_transparent"}:
+                    raise ServiceError("YouTube returned too many feed redirects.")
+                for entry in data.get("entries") or ():
+                    if self.cancelled.is_set():
+                        return
+                    if entry and not self.service._is_mix_entry(entry):
+                        yield self.service._item(entry)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(cookie_path)
+
+    def read_page(self, limit: int = 36) -> tuple[list[MediaItem], bool]:
+        with self.lock:
+            result = []
+            try:
+                while len(result) < limit and not self.cancelled.is_set():
+                    try:
+                        result.append(next(self.entries))
+                    except StopIteration:
+                        self.exhausted = True
+                        break
+                return result, self.exhausted
+            finally:
+                if self.cancelled.is_set():
+                    self.entries.close()
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+        def close() -> None:
+            with self.lock:
+                self.entries.close()
+        threading.Thread(target=close, daemon=True, name="recommendations-close").start()

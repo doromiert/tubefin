@@ -642,6 +642,7 @@ class ConfigStoreTests(unittest.TestCase):
                 store.load_player_settings(),
                 {
                     "buffer_seconds": 60,
+                    "scaling_mode": "default",
                     "default_caption_language": "",
                     "preferred_audio_language": "",
                     "sponsorblock_enabled": True,
@@ -663,6 +664,7 @@ class ConfigStoreTests(unittest.TestCase):
                 store.load_player_settings(),
                 {
                     "buffer_seconds": 45,
+                    "scaling_mode": "default",
                     "default_caption_language": "",
                     "preferred_audio_language": "",
                     "sponsorblock_enabled": False,

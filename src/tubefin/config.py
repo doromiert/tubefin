@@ -96,6 +96,7 @@ class ConfigStore:
                     category_behaviors[category] = behavior
         return {
             "buffer_seconds": buffer_seconds,
+            "scaling_mode": "nearest" if player.get("scaling_mode") == "nearest" else "default",
             "default_caption_language": str(
                 player.get("default_caption_language") or ""
             ).strip(),
@@ -110,6 +111,7 @@ class ConfigStore:
         self,
         *,
         buffer_seconds: int | None = None,
+        scaling_mode: str | None = None,
         default_caption_language: str | None = None,
         preferred_audio_language: str | None = None,
         sponsorblock_enabled: bool | None = None,
@@ -120,6 +122,8 @@ class ConfigStore:
         if not isinstance(player, dict):
             player = {}
             payload["player"] = player
+        if scaling_mode is not None:
+            player["scaling_mode"] = "nearest" if scaling_mode == "nearest" else "default"
         if buffer_seconds is not None:
             player["buffer_seconds"] = max(5, min(300, buffer_seconds))
         if default_caption_language is not None:

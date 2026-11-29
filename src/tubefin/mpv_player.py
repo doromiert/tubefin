@@ -442,6 +442,8 @@ class MpvPlayer(Gtk.Box):
         on_seek_feedback: Callable[[int], None] | None = None,
         on_controls_visibility: Callable[[bool], None] | None = None,
         buffer_seconds: int = 20,
+        scaling_mode: str = "default",
+        on_scaling_changed: Callable[[str], None] | None = None,
         on_buffer_changed: Callable[[int], None] | None = None,
         on_state_changed: Callable[[float, float, bool], None] | None = None,
         default_caption_language: str = "",
@@ -461,6 +463,8 @@ class MpvPlayer(Gtk.Box):
         self.on_seek_feedback = on_seek_feedback
         self.on_controls_visibility = on_controls_visibility
         self.on_buffer_changed = on_buffer_changed
+        self.on_scaling_changed = on_scaling_changed
+        self.scaling_mode = "nearest" if scaling_mode == "nearest" else "default"
         self.on_state_changed = on_state_changed
         self.default_caption_language = default_caption_language.strip()
         self.default_audio_language = default_audio_language.strip()
@@ -523,6 +527,8 @@ class MpvPlayer(Gtk.Box):
             demuxer_max_bytes="32MiB",
             audio_client_name="TubeFin",
         )
+        self.default_scalers = {name: self.player[name] for name in ("scale", "cscale", "dscale")}
+        self._apply_scaling()
         self.video = MpvGLArea(self.player, self.on_error)
         click = Gtk.GestureClick(button=1)
         click.connect("released", self._video_clicked)
@@ -638,6 +644,11 @@ class MpvPlayer(Gtk.Box):
         self.buffer.set_tooltip_text("Network buffer")
         self.buffer.connect("notify::selected", self._buffer_changed)
         self.buffer.set_halign(Gtk.Align.END)
+        self.scaling = Gtk.DropDown.new_from_strings(["Default", "Nearest Neighbor"])
+        self.scaling.set_halign(Gtk.Align.END)
+        self.scaling.set_tooltip_text("Video scaling")
+        self.scaling.set_selected(1 if self.scaling_mode == "nearest" else 0)
+        self.scaling.connect("notify::selected", self._scaling_changed)
         self.speed_values = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
         self.speed_control = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL, spacing=6
@@ -721,6 +732,7 @@ class MpvPlayer(Gtk.Box):
             ("Closed captions", self.captions),
             ("Audio track", self.audio),
             ("Network buffer", self.buffer),
+            ("Scaling", self.scaling),
             ("Playback speed", self.speed_control),
             ("Subtitle offset", self.subtitle_offset_control),
             ("Volume", self.volume_control),
@@ -1258,6 +1270,7 @@ class MpvPlayer(Gtk.Box):
             self.captions,
             self.audio,
             self.buffer,
+            self.scaling,
             self.speed_control,
             self.subtitle_offset_control,
             self.volume_control,
@@ -1535,6 +1548,20 @@ class MpvPlayer(Gtk.Box):
         if "auto" in label_value.casefold():
             score -= 0.01
         return score
+
+    def _apply_scaling(self) -> None:
+        for option, default in self.default_scalers.items():
+            # mpv exposes an unset/inherited chroma scaler as the integer zero.
+            value = (
+                "nearest" if self.scaling_mode == "nearest" else ("" if default == 0 else default)
+            )
+            self.player.command_async("set", option, value)
+
+    def _scaling_changed(self, dropdown: Gtk.DropDown, _property: object) -> None:
+        self.scaling_mode = "nearest" if dropdown.get_selected() == 1 else "default"
+        self._apply_scaling()
+        if self.on_scaling_changed:
+            self.on_scaling_changed(self.scaling_mode)
 
     def _buffer_changed(self, dropdown: Gtk.DropDown, _property: object) -> None:
         values = [10, 20, 30, 60, 120]

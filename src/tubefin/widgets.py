@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import threading
 import urllib.parse
@@ -787,3 +788,63 @@ class SectionShelf(Gtk.Box):
                 cards.append(card)
             child = child.get_next_sibling()
         return cards
+
+
+class RecommendationShelf(SectionShelf):
+    """Retain feed metadata, but instantiate only three viewports of media cards."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        self.items: list[MediaItem] = []
+        self.window_range = (-1, -1)
+        self.columns = 0
+        self.row_height = 248
+        super().__init__(*args, **kwargs)
+        self.top_space = Gtk.Box()
+        self.bottom_space = Gtk.Box()
+        self.content_box.remove(self.flow)
+        self.content_box.append(self.top_space)
+        self.content_box.append(self.flow)
+        self.content_box.append(self.bottom_space)
+
+    def append_items(self, items: list[MediaItem]) -> None:
+        self.items.extend(items)
+
+    def remove_item(self, item_id: str) -> None:
+        self.items = [item for item in self.items if item.id != item_id]
+        self.window_range = (-1, -1)
+
+    def update_window(self, scroller: Gtk.ScrolledWindow) -> None:
+        if not self.get_mapped() or self.content_box.get_width() <= 0:
+            return
+        viewport_widget = scroller.get_child()
+        content = viewport_widget.get_child() if isinstance(viewport_widget, Gtk.Viewport) else viewport_widget
+        ok, bounds = self.content_box.compute_bounds(content)
+        if not ok:
+            return
+        viewport = max(1, scroller.get_height())
+        width = max(1, self.content_box.get_width())
+        columns = max(1, min(20, (width + 10) // 281))
+        y = max(0, scroller.get_vadjustment().get_value() - bounds.get_y())
+        rows = math.ceil(len(self.items) / columns)
+        first_row = min(rows, max(0, math.floor((y - viewport) / self.row_height)))
+        last_row = min(rows, math.ceil((y + 2 * viewport) / self.row_height))
+        first, last = first_row * columns, min(len(self.items), last_row * columns)
+        if (first, last) != self.window_range or columns != self.columns:
+            wanted = {item.id for item in self.items[first:last]}
+            current = {card.item.id: card for card in self.cards()}
+            for key, card in current.items():
+                if key not in wanted:
+                    self.flow.remove(card.get_parent())
+            for index, item in enumerate(self.items[first:last]):
+                if item.id not in current:
+                    self.flow.insert(self._card(item), index)
+            self.flow.set_min_children_per_line(columns)
+            self.flow.set_max_children_per_line(columns)
+            self.window_range = (first, last)
+            self.columns = columns
+        card = self.flow.get_first_child()
+        if card:
+            self.row_height = card.measure(Gtk.Orientation.VERTICAL, -1)[1] + 14
+        self.top_space.set_size_request(-1, first_row * self.row_height)
+        self.bottom_space.set_size_request(-1, (rows - last_row) * self.row_height)
+        self.flow.set_visible(first < last)
