@@ -499,6 +499,7 @@ class MpvPlayer(Gtk.Box):
         self.swipe_progress = 0.0
         self.swipe_reset_source = 0
         self.time_has_hours = False
+        self.picker_popovers: set[Gtk.Popover] = set()
         self.playback_speed = 1.0
         self.subtitle_offset = 0.0
         self.sync_speed = 1.0
@@ -749,6 +750,8 @@ class MpvPlayer(Gtk.Box):
         self.settings_popover.connect(
             "notify::visible", self._settings_visibility_changed
         )
+        for picker in (self.quality, self.captions, self.audio, self.buffer, self.scaling):
+            picker.connect("realize", self._bind_picker_popovers)
         settings = Gtk.MenuButton(
             icon_name="emblem-system-symbolic",
             tooltip_text="Playback settings",
@@ -1486,6 +1489,27 @@ class MpvPlayer(Gtk.Box):
         if self.syncing_options:
             return
         self._apply_caption_selection()
+
+    def _bind_picker_popovers(self, picker: Gtk.Widget) -> None:
+        pending = [picker]
+        while pending:
+            widget = pending.pop()
+            child = widget.get_first_child()
+            while child:
+                if isinstance(child, Gtk.Popover) and child not in self.picker_popovers:
+                    self.picker_popovers.add(child)
+                    child.connect("closed", lambda *_: GLib.idle_add(
+                        self._restore_settings_grab, picker))
+                pending.append(child)
+                child = child.get_next_sibling()
+
+    def _restore_settings_grab(self, picker: Gtk.Widget) -> bool:
+        if self.settings_popover.get_visible() and not self.shutting_down:
+            # Nested GDK popup dismissal can leave the parent without its input grab.
+            self.settings_popover.popdown()
+            self.settings_button.set_active(True)
+            picker.grab_focus()
+        return GLib.SOURCE_REMOVE
 
     def _apply_caption_selection(self) -> None:
         selected = self.captions.get_selected()

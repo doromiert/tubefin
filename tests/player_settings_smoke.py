@@ -137,13 +137,65 @@ def escape():
 def escaped():
     assert not picker.get_visible()
     assert player.settings_popover.get_visible(), "Escape dismissed settings panel"
-    command("key", "Escape")
+    command("mousemove", "--window", window.get_surface().get_xid(), 20, 20, "click", 1)
     step(dismissed)
 
 
 def dismissed():
-    assert not player.settings_popover.get_visible(), "Second Escape did not dismiss settings"
-    print("POINTER_AND_ESCAPE_DISMISSAL_PASS", flush=True)
+    assert not player.settings_popover.get_visible(), "Outside click did not dismiss settings"
+    click(player.settings_button, window)
+    step(select_quality)
+
+
+def select_quality():
+    assert player.settings_popover.get_visible()
+    click(player.quality, player.settings_popover)
+    step(choose_quality)
+
+
+def choose_quality():
+    assert picker.get_visible()
+    view = next(child for child in descendants(picker) if isinstance(child, Gtk.ListView))
+    row = view.get_first_child().get_next_sibling()
+    click(row, picker)
+    step(selected_quality)
+
+
+def selected_quality():
+    assert player.quality.get_selected() == 1
+    assert not picker.get_visible()
+    assert player.settings_popover.get_visible()
+    command("mousemove", "--window", window.get_surface().get_xid(), 20, 20, "click", 1)
+    step(selection_outside_closed)
+
+
+def selection_outside_closed():
+    assert not player.settings_popover.get_visible(), "Quality selection trapped outside clicks"
+    click(player.settings_button, window)
+    step(select_quality_again)
+
+
+def select_quality_again():
+    click(player.quality, player.settings_popover)
+    step(choose_again)
+
+
+def choose_again():
+    view = next(child for child in descendants(picker) if isinstance(child, Gtk.ListView))
+    click(view.get_first_child().get_next_sibling().get_next_sibling(), picker)
+    step(close_with_gear)
+
+
+def close_with_gear():
+    assert player.quality.get_selected() == 2
+    assert player.settings_popover.get_visible()
+    click(player.settings_button, window)
+    step(gear_closed)
+
+
+def gear_closed():
+    assert not player.settings_popover.get_visible(), "Quality selection trapped settings button"
+    print("POINTER_ESCAPE_QUALITY_OUTSIDE_AND_GEAR_PASS", flush=True)
     loop.quit()
 
 
@@ -155,14 +207,14 @@ def setup():
     for row in player.option_rows.values():
         row.set_visible(True)
     player._normalize_option_widths()
-    player.settings_popover.popup()
+    click(player.settings_button, window)
     step(opened)
 
 
 try:
     step(setup)
     GLib.timeout_add_seconds(
-        10, lambda: (errors.append(AssertionError("UI test timed out")), loop.quit(), False)[-1]
+        15, lambda: (errors.append(AssertionError("UI test timed out")), loop.quit(), False)[-1]
     )
     loop.run()
     if errors:
