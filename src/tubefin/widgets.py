@@ -798,6 +798,7 @@ class RecommendationShelf(SectionShelf):
         self.window_range = (-1, -1)
         self.columns = 0
         self.row_height = 248
+        self.scroller = None
         super().__init__(*args, **kwargs)
         self.top_space = Gtk.Box()
         self.bottom_space = Gtk.Box()
@@ -812,8 +813,12 @@ class RecommendationShelf(SectionShelf):
     def remove_item(self, item_id: str) -> None:
         self.items = [item for item in self.items if item.id != item_id]
         self.window_range = (-1, -1)
+        super().remove_item(item_id)
+        if self.scroller is not None:
+            self.update_window(self.scroller)
 
     def update_window(self, scroller: Gtk.ScrolledWindow) -> None:
+        self.scroller = scroller
         if not self.get_mapped() or self.content_box.get_width() <= 0:
             return
         viewport_widget = scroller.get_child()

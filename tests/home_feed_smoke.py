@@ -203,6 +203,9 @@ def check_default():
     w._home_reload_ready(serial, Mock(), ([replacement], True))
     w._recommendations_loaded(old_generation, [MediaItem("stale", "Stale")], True)
     assert [item.id for item in w.recommendation_items] == ["replacement"]
+    w.recommendation_shelf.update_window(w.home_scroller)
+    w.recommendation_shelf.remove_item("replacement")
+    assert not w.recommendation_shelf.cards()
     print("CANCEL_LATE_RESPONSE_TOP_GUARD_SCALING_PASS", round(max(gaps[1:]) * 1000, 1), flush=True)
     app.quit()
 
