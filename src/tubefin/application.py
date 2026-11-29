@@ -1999,6 +1999,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             default_caption_language=self.default_caption_language,
             default_audio_language=self.preferred_audio_language,
             youtube_cookie_file=str(self.youtube.cookie_file),
+            pointer_area=stage,
         )
         stage.set_child(self.mpv_player)
         self.fullscreen_title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)

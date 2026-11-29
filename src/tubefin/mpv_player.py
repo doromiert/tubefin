@@ -449,6 +449,7 @@ class MpvPlayer(Gtk.Box):
         default_caption_language: str = "",
         default_audio_language: str = "",
         youtube_cookie_file: str = "",
+        pointer_area: Gtk.Widget | None = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.set_focusable(True)
@@ -505,6 +506,7 @@ class MpvPlayer(Gtk.Box):
         self.sync_speed = 1.0
         self.last_audible_volume = 100.0
         self.last_motion: tuple[float, float] | None = None
+        self.pointer_inside_player = False
         ytdl_raw_options = ["ignore-config=", "js-runtimes=deno"]
         if youtube_cookie_file:
             ytdl_raw_options.append(f"cookies={youtube_cookie_file}")
@@ -590,8 +592,10 @@ class MpvPlayer(Gtk.Box):
         self.controls.set_valign(Gtk.Align.END)
         self.playback_overlay.add_overlay(self.controls)
         motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self._pointer_enter)
         motion.connect("motion", self._motion)
-        self.video.add_controller(motion)
+        motion.connect("leave", self._pointer_leave)
+        (pointer_area or self.playback_overlay).add_controller(motion)
         self._observe()
 
     def _build_controls(self) -> Gtk.Widget:
@@ -1037,6 +1041,9 @@ class MpvPlayer(Gtk.Box):
             return True
 
     def reveal_controls(self) -> None:
+        if not self.pointer_inside_player and not self.settings_popover.get_visible():
+            self.hide_controls()
+            return
         self.controls.set_visible(True)
         self.fullscreen_transport.set_visible(self.fullscreen_mode)
         self._sync_chapter_label()
@@ -1051,6 +1058,7 @@ class MpvPlayer(Gtk.Box):
     def set_fullscreen_mode(self, fullscreen: bool) -> None:
         self.fullscreen_mode = fullscreen
         self._move_transport_controls(fullscreen)
+        self.controls.set_visible(True)
         controls_height = self.controls.measure(Gtk.Orientation.VERTICAL, -1)[1]
         self.chapter_label.set_margin_bottom(controls_height if fullscreen else 0)
         self.fullscreen_button.set_icon_name(
@@ -1265,7 +1273,13 @@ class MpvPlayer(Gtk.Box):
     def _settings_visibility_changed(
         self, _popover: Gtk.Popover, _property: object
     ) -> None:
-        self.reveal_controls()
+        # Settle nested-popup grab restoration before deciding whether to hide.
+        GLib.idle_add(self._sync_settings_controls)
+
+    def _sync_settings_controls(self) -> bool:
+        if not self.shutting_down:
+            self.reveal_controls()
+        return GLib.SOURCE_REMOVE
 
     def _normalize_option_widths(self) -> bool:
         controls = (
@@ -1285,6 +1299,16 @@ class MpvPlayer(Gtk.Box):
         for control in controls:
             control.set_size_request(width, -1)
         return GLib.SOURCE_REMOVE
+
+    def _pointer_enter(self, _controller, x: float, y: float) -> None:
+        self.pointer_inside_player = True
+        self.last_motion = None
+        self._motion(_controller, x, y)
+
+    def _pointer_leave(self, _controller) -> None:
+        self.pointer_inside_player = False
+        self.last_motion = None
+        self.hide_controls()
 
     def _motion(self, _controller: Gtk.EventControllerMotion, _x: float, _y: float) -> None:
         position = (_x, _y)

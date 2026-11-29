@@ -22,6 +22,11 @@
     <name>TubeFin contributors</name>
   </developer>
   <releases>
+    <release version="1.7.7" date="2026-11-29">
+      <description>
+        <p>Hides playback controls immediately when the pointer leaves the player while preserving the hovered fullscreen idle timeout and interactive menus.</p>
+      </description>
+    </release>
     <release version="1.7.6" date="2026-11-29">
       <description>
         <p>Restores settings-panel dismissal after changing quality or closing a nested picker.</p>
