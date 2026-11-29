@@ -15,7 +15,7 @@ for key in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_S
     os.environ[key] = str(Path(private.name) / key)
     Path(os.environ[key]).mkdir()
 server = subprocess.Popen(
-    [shutil.which("Xvfb"), "-displayfd", "1", "-screen", "0", "2400x1400x24", "-nolisten", "tcp"],
+    [shutil.which("Xvfb"), "-displayfd", "1", "-screen", "0", "4800x2800x24", "-nolisten", "tcp"],
     stdout=subprocess.PIPE,
     stderr=subprocess.DEVNULL,
     text=True,
@@ -50,7 +50,7 @@ def heartbeat():
     return GLib.SOURCE_CONTINUE
 
 
-def later(callback):
+def later(callback, delay=200):
     def run():
         try:
             print("STEP", callback.__name__, flush=True)
@@ -63,7 +63,7 @@ def later(callback):
             app.quit()
         return GLib.SOURCE_REMOVE
 
-    GLib.timeout_add(200, run)
+    GLib.timeout_add(delay, run)
 
 
 def setup(*_):
@@ -137,7 +137,14 @@ def cancel_reload():
     assert w.home_scroller.get_vadjustment().get_value() == saved_position
     w.home_scroller.get_vadjustment().set_value(0)
     subprocess.run(
-        ["xdotool", "windowsize", str(w.get_surface().get_xid()), "1700", "820"], check=True
+        [
+            "xdotool",
+            "windowsize",
+            str(w.get_surface().get_xid()),
+            str(1700 * w.get_scale_factor()),
+            str(820 * w.get_scale_factor()),
+        ],
+        check=True,
     )
     later(resized)
 
@@ -207,6 +214,168 @@ def check_default():
     w.recommendation_shelf.remove_item("replacement")
     assert not w.recommendation_shelf.cards()
     print("CANCEL_LATE_RESPONSE_TOP_GUARD_SCALING_PASS", round(max(gaps[1:]) * 1000, 1), flush=True)
+    w.current_item = MediaItem("layout-fixture", "Overlay layout", source="local")
+    w.player_title.set_label("Overlay layout")
+    w.player_description.set_text("Layout fixture details.\n" * 80)
+    w.player_status_box.set_visible(False)
+    w._show_player()
+    later(layout_ready)
+
+
+def rectangle(widget, target=None):
+    ok, bounds = widget.compute_bounds(target or w.player_page_overlay)
+    assert ok
+    return tuple(
+        round(x) for x in (bounds.get_x(), bounds.get_y(), bounds.get_width(), bounds.get_height())
+    )
+
+
+def layout_ready():
+    global layout_before
+    p = w.mpv_player
+    assert p.controls.get_parent() == p.playback_overlay, "App moved controls into document flow"
+    assert p.controls.get_visible()
+    layout_before = (rectangle(p.video), rectangle(w.player_details))
+    p.controls.set_visible(False)
+    later(layout_hidden)
+
+
+def layout_hidden():
+    p = w.mpv_player
+    assert (rectangle(p.video), rectangle(w.player_details)) == layout_before
+    p.reveal_controls()
+    p.hide_controls()
+    assert p.controls.get_visible(), "Windowed controls must always remain visible"
+    later(layout_shown)
+
+
+def layout_shown():
+    global visibility_changes
+    p = w.mpv_player
+    assert (rectangle(p.video), rectangle(w.player_details)) == layout_before
+    visibility_changes = []
+    p.controls.connect(
+        "notify::visible", lambda *_: visibility_changes.append(p.controls.get_visible())
+    )
+    x, y, width, height = rectangle(p.playback_overlay, w)
+    subprocess.run(
+        [
+            "xdotool",
+            "mousemove",
+            "--window",
+            str(w.get_surface().get_xid()),
+            str((x + width // 2) * w.get_scale_factor()),
+            str((y + height - 1) * w.get_scale_factor()),
+        ],
+        check=True,
+    )
+    later(boundary_stable, delay=600)
+
+
+def boundary_stable():
+    assert not visibility_changes, visibility_changes
+    assert (rectangle(w.mpv_player.video), rectangle(w.player_details)) == layout_before
+    w.player_comments_panel.set_visible(True)
+    for i in range(20):
+        label = Gtk.Label(
+            label=f"Example comment {i}. " + "Wrapped comment words. " * 20,
+            wrap=True,
+            max_width_chars=1,
+            xalign=0,
+        )
+        w.comments_box.append(label)
+    w._update_player_sidebar_layout()
+    later(begin_sidebar_drag)
+
+
+def begin_sidebar_drag():
+    global drag_origin, drag_width, drag_steps, last_drag_width
+    handle = w.player_comments_panel.get_first_child()
+    x, y, width, height = rectangle(handle, w)
+    drag_origin = (x + width // 2, y + min(100, height // 2))
+    drag_width = w.player_sidebar_width
+    last_drag_width = drag_width
+    drag_steps = iter([24, 48, 72, 96, 120, 144, 168, 192, 168, 144, 120, 96, 72, 48, 24, 0])
+    subprocess.run(
+        [
+            "xdotool",
+            "mousemove",
+            "--window",
+            str(w.get_surface().get_xid()),
+            str(drag_origin[0] * w.get_scale_factor()),
+            str(drag_origin[1] * w.get_scale_factor()),
+            "mousedown",
+            "1",
+        ],
+        check=True,
+    )
+    later(move_sidebar, delay=50)
+
+
+def move_sidebar():
+    global drag_delta
+    drag_delta = next(drag_steps, None)
+    if drag_delta is None:
+        subprocess.run(["xdotool", "mouseup", "1"], check=True)
+        print("TRUE_OVERLAY_STABLE_VIDEO_BOUNDARY_AND_SIDEBAR_DRAG_PASS", flush=True)
+        begin_sticky_check()
+        return
+    subprocess.run(
+        [
+            "xdotool",
+            "mousemove",
+            "--window",
+            str(w.get_surface().get_xid()),
+            str((drag_origin[0] - drag_delta) * w.get_scale_factor()),
+            str(drag_origin[1] * w.get_scale_factor()),
+        ],
+        check=True,
+    )
+    later(sidebar_sample, delay=50)
+
+
+def sidebar_sample():
+    expected = drag_width + drag_delta
+    assert abs(w.player_sidebar_width - expected) <= 2, (w.player_sidebar_width, expected)
+    assert abs(w.player_comments_panel.get_width() - expected) <= 2, (
+        w.player_comments_panel.get_width(),
+        expected,
+    )
+    assert w.mpv_player.controls.get_parent() == w.mpv_player.playback_overlay
+    assert w.mpv_player.controls.get_visible()
+    move_sidebar()
+
+
+def begin_sticky_check():
+    global scroll_before
+    adjustment = w.player_scroller.get_vadjustment()
+    scroll_before = (
+        w.mpv_player.video.get_height(),
+        adjustment.get_upper(),
+        adjustment.get_page_size(),
+    )
+    adjustment.set_value(w.player_playback_row.get_height() + 10)
+    later(sticky_overlays)
+
+
+def sticky_overlays():
+    p = w.mpv_player
+    adjustment = w.player_scroller.get_vadjustment()
+    assert p.controls.get_parent() == w.player_controls_host
+    assert p.controls.get_visible()
+    assert (
+        p.video.get_height(),
+        adjustment.get_upper(),
+        adjustment.get_page_size(),
+    ) == scroll_before
+    adjustment.set_value(0)
+    later(sticky_returns)
+
+
+def sticky_returns():
+    assert w.mpv_player.controls.get_parent() == w.mpv_player.playback_overlay
+    assert w.mpv_player.controls.get_visible()
+    print("WINDOWED_STICKY_CONTROLS_WITHOUT_LAYOUT_RESERVATION_PASS", flush=True)
     app.quit()
 
 

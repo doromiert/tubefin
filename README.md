@@ -135,6 +135,10 @@ not hide working 4K/HDR choices for public videos. Every available resolution
 remains selectable manually, including 4K and 8K. Separate video and original-audio
 streams are played together; HDR variants are labelled in the quality menu.
 
+The windowed progress bar stays visible over the video without reserving layout
+space; after scrolling past the video it floats over the page. Fullscreen controls
+hide immediately on pointer leave and use the idle timeout while hovered.
+
 Playback settings offer Default and Nearest Neighbor video scaling. Default
 restores mpv's original filters; Nearest Neighbor uses nearest-pixel sampling for
 upscaling, downscaling and chroma. The selection persists between launches.

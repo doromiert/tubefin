@@ -273,6 +273,11 @@ def menu_closed_outside():
     assert not player.controls.get_visible()
     assert not player.hide_controls_source
     print("POINTER_LEAVE_IMMEDIATE_INSIDE_TIMEOUT_AND_MENU_PASS", flush=True)
+    player.set_fullscreen_mode(False)
+    player.hide_controls()
+    assert player.controls.get_visible(), "Windowed progress bar must stay visible"
+    assert not player.hide_controls_source
+    print("WINDOWED_CONTROLS_ALWAYS_VISIBLE_PASS", flush=True)
     loop.quit()
 
 

@@ -1961,9 +1961,10 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.player_bar = self.header
 
         self.player_controls_host = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.player_controls_host.set_valign(Gtk.Align.START)
         self.player_controls_host.set_visible(False)
-        self.reparenting_player_controls = False
-        player_column.append(self.player_controls_host)
+        page.add_overlay(self.player_controls_host)
+        page.set_measure_overlay(self.player_controls_host, False)
         self.player_scroller = Gtk.ScrolledWindow(vexpand=True)
         self.player_scroller.set_policy(
             Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC
@@ -2090,6 +2091,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
         self.player_sidebar_width = 340
         self.player_sidebar_drag_width = self.player_sidebar_width
+        self.player_sidebar_drag_page_x = None
+        self.player_sidebar_drag_local_x = 0.0
         self.player_page_active = False
         self.player_comments_panel = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
@@ -2313,15 +2316,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
         self.player_playback_row = playback
         player_content.append(playback)
-        self.player_inline_controls_host = Gtk.Box(
-            orientation=Gtk.Orientation.VERTICAL
-        )
-        player_content.append(self.player_inline_controls_host)
-        self._set_player_controls_sticky(False)
-        self.player_scroller.get_vadjustment().connect(
-            "value-changed", self._player_scroll_changed
-        )
-
+        self.player_scroller.get_vadjustment().connect("value-changed", self._player_scroll_changed)
         self.player_details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         details = self.player_details
         details.add_css_class("player-details")
@@ -2462,24 +2457,37 @@ class TubeFinWindow(Adw.ApplicationWindow):
         return handle
 
     def _player_sidebar_drag_begin(
-        self, _gesture: Gtk.GestureDrag, _x: float, _y: float
+        self, gesture: Gtk.GestureDrag, x: float, _y: float
     ) -> None:
         self.player_sidebar_drag_width = self.player_sidebar_width
+        self.player_sidebar_drag_page_x = None
+        ok, bounds = gesture.get_widget().compute_bounds(self.player_page_overlay)
+        if ok:
+            self.player_sidebar_drag_local_x = x
+            self.player_sidebar_drag_page_x = bounds.get_x() + x
 
     def _player_sidebar_drag_update(
-        self, _gesture: Gtk.GestureDrag, offset_x: float, _offset_y: float
+        self, gesture: Gtk.GestureDrag, offset_x: float, _offset_y: float
     ) -> None:
+        if self.player_sidebar_drag_page_x is None:
+            return
+        ok, bounds = gesture.get_widget().compute_bounds(self.player_page_overlay)
+        if not ok:
+            return
+        # The handle moves during the drag; measure in the stable page coordinates.
+        page_x = bounds.get_x() + self.player_sidebar_drag_local_x + offset_x
         page_width = max(360, self.player_page_overlay.get_width())
-        width = round(self.player_sidebar_drag_width - offset_x)
-        self.player_sidebar_width = max(
-            PLAYER_SIDEBAR_MIN_WIDTH, min(width, page_width - 80)
-        )
+        width = round(self.player_sidebar_drag_width - (page_x - self.player_sidebar_drag_page_x))
+        width = max(PLAYER_SIDEBAR_MIN_WIDTH, min(width, page_width - 80))
+        if width == self.player_sidebar_width:
+            return
+        self.player_sidebar_width = width
         for panel in (
             self.player_comments_panel,
             self.player_live_chat_panel,
             self.player_queue_panel,
         ):
-            panel.set_size_request(self.player_sidebar_width, -1)
+            panel.set_size_request(width, -1)
         self._comment_text_changed()
         self._update_player_sidebar_layout()
 
@@ -2511,6 +2519,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         )
         if self.player_column.get_margin_end() != reserved:
             self.player_column.set_margin_end(reserved)
+        self.player_controls_host.set_margin_end(reserved)
 
     def _normal_video_height_limit(self) -> int | None:
         if self._player_is_fullscreen():
@@ -2518,7 +2527,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         viewport_height = self.player_scroller.get_height()
         if viewport_height <= 0:
             return None
-        # Keep the transport row plus the title and primary actions visible
+        # Keep the title and primary actions visible
         # without scrolling in a normally sized window.
         return max(180, viewport_height - 176)
 
@@ -9114,83 +9123,32 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.window_title.set_subtitle(self.current_item.source.capitalize())
         self.mini_player.set_visible(False)
 
+    def _player_scroll_changed(self, adjustment: Gtk.Adjustment) -> None:
+        if not self.mpv_player or self.mpv_player.fullscreen_mode:
+            return
+        self._set_player_controls_sticky(
+            adjustment.get_value() >= max(1, self.player_playback_row.get_height()) - 1
+        )
+
     def _set_player_controls_sticky(self, sticky: bool) -> None:
-        if (
-            not self.mpv_player
-            or self.mpv_player.fullscreen_mode
-            or self.reparenting_player_controls
-        ):
+        if not self.mpv_player:
             return
         controls = self.mpv_player.controls
-        destination = (
-            self.player_controls_host if sticky else self.player_inline_controls_host
-        )
-        if controls.get_parent() == destination:
-            self.player_controls_host.set_visible(sticky)
-            return
-        self.reparenting_player_controls = True
-        try:
-            minimum, natural, _minimum_baseline, _natural_baseline = controls.measure(
-                Gtk.Orientation.VERTICAL, -1
-            )
-            controls_height = max(1, controls.get_height(), minimum, natural)
-            self._detach_player_controls()
+        destination = self.player_controls_host if sticky else self.mpv_player.playback_overlay
+        if controls.get_parent() != destination:
+            parent = controls.get_parent()
+            if isinstance(parent, Gtk.Overlay):
+                parent.remove_overlay(controls)
+            elif isinstance(parent, Gtk.Box):
+                parent.remove(controls)
             if sticky:
-                self.player_inline_controls_host.set_size_request(-1, controls_height)
                 controls.set_valign(Gtk.Align.FILL)
                 self.player_controls_host.append(controls)
-                self.player_controls_host.set_visible(True)
             else:
-                self.player_controls_host.set_visible(False)
-                self.player_inline_controls_host.set_size_request(-1, -1)
-                controls.set_valign(Gtk.Align.FILL)
-                self.player_inline_controls_host.append(controls)
-        finally:
-            self.reparenting_player_controls = False
-
-    def _detach_player_controls(self) -> None:
-        if not self.mpv_player:
-            return
-        controls = self.mpv_player.controls
-        parent = controls.get_parent()
-        if parent == self.mpv_player.playback_overlay:
-            self.mpv_player.playback_overlay.remove_overlay(controls)
-        elif parent == self.player_controls_host:
-            self.player_controls_host.remove(controls)
-        elif parent == self.player_inline_controls_host:
-            self.player_inline_controls_host.remove(controls)
-
-    def _player_scroll_changed(self, adjustment: Gtk.Adjustment) -> None:
-        if (
-            not self.mpv_player
-            or self.mpv_player.fullscreen_mode
-            or self.reparenting_player_controls
-        ):
-            return
-        controls_top = max(1, self.player_playback_row.get_height())
-        self._set_player_controls_sticky(
-            adjustment.get_value() >= controls_top - 1
-        )
-
-    def _set_player_controls_fullscreen(self, fullscreen: bool) -> None:
-        if not self.mpv_player:
-            return
-        controls = self.mpv_player.controls
-        self.reparenting_player_controls = True
-        try:
-            self._detach_player_controls()
-            self.player_controls_host.set_visible(False)
-            if fullscreen:
                 controls.set_valign(Gtk.Align.END)
                 self.mpv_player.playback_overlay.add_overlay(controls)
-                return
-            self.player_inline_controls_host.set_size_request(-1, -1)
-            controls.set_valign(Gtk.Align.FILL)
-            self.player_inline_controls_host.append(controls)
-        finally:
-            self.reparenting_player_controls = False
-
-        self._player_scroll_changed(self.player_scroller.get_vadjustment())
+                self.mpv_player.playback_overlay.set_measure_overlay(controls, False)
+        self.player_controls_host.set_visible(sticky)
 
     def _player_is_fullscreen(self) -> bool:
         return self.is_fullscreen()
@@ -9215,7 +9173,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.fullscreen_title.set_visible(False)
             self.fullscreen_title.set_opacity(0)
             self.mpv_player.set_fullscreen_mode(False)
-            self._set_player_controls_fullscreen(False)
+            self._player_scroll_changed(self.player_scroller.get_vadjustment())
             self.fullscreen_comments_button.set_visible(False)
             self.fullscreen_live_chat_button.set_visible(False)
             self._update_transport_buttons()
@@ -9225,6 +9183,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.split_view.get_max_sidebar_width(),
             self.split_view.get_sidebar_width_fraction(),
         )
+        self._set_player_controls_sticky(False)
         self.fullscreen()
         self.sidebar_page.set_visible(False)
         self.header_overlay.set_visible(False)
@@ -9235,7 +9194,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.player_details.set_visible(False)
         self.sync_banner.set_visible(False)
         self.player_scroller.get_vadjustment().set_value(0)
-        self._set_player_controls_fullscreen(True)
         self.fullscreen_title.set_visible(True)
         self.fullscreen_title.set_opacity(1)
         self.fullscreen_comments_button.set_visible(

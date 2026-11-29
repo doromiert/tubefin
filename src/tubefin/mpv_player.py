@@ -591,6 +591,7 @@ class MpvPlayer(Gtk.Box):
         self.controls.set_halign(Gtk.Align.FILL)
         self.controls.set_valign(Gtk.Align.END)
         self.playback_overlay.add_overlay(self.controls)
+        self.playback_overlay.set_measure_overlay(self.controls, False)
         motion = Gtk.EventControllerMotion()
         motion.connect("enter", self._pointer_enter)
         motion.connect("motion", self._motion)
@@ -1041,7 +1042,11 @@ class MpvPlayer(Gtk.Box):
             return True
 
     def reveal_controls(self) -> None:
-        if not self.pointer_inside_player and not self.settings_popover.get_visible():
+        if (
+            self.fullscreen_mode
+            and not self.pointer_inside_player
+            and not self.settings_popover.get_visible()
+        ):
             self.hide_controls()
             return
         self.controls.set_visible(True)
@@ -1322,7 +1327,7 @@ class MpvPlayer(Gtk.Box):
         self.reveal_controls()
 
     def _hide_controls(self) -> bool:
-        if self.settings_popover.get_visible():
+        if not self.fullscreen_mode or self.settings_popover.get_visible():
             self.hide_controls_source = 0
             return GLib.SOURCE_REMOVE
         self.controls.set_visible(False)
@@ -1334,7 +1339,7 @@ class MpvPlayer(Gtk.Box):
         return GLib.SOURCE_REMOVE
 
     def hide_controls(self) -> None:
-        if self.settings_popover.get_visible():
+        if not self.fullscreen_mode or self.settings_popover.get_visible():
             return
         if self.hide_controls_source:
             GLib.source_remove(self.hide_controls_source)
