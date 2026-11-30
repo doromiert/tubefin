@@ -1,5 +1,5 @@
 pkgname=tubefin
-pkgver=1.7.9
+pkgver=1.7.10
 pkgrel=1
 pkgdesc='Native GTK YouTube and Jellyfin client'
 arch=('any')

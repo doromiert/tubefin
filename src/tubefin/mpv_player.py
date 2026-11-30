@@ -1536,6 +1536,12 @@ class MpvPlayer(Gtk.Box):
         if self.settings_popover.get_visible() and not self.shutting_down:
             # Nested GDK popup dismissal can leave the parent without its input grab.
             self.settings_popover.popdown()
+            # Finish native popup teardown before creating its replacement.
+            GLib.idle_add(self._reopen_settings, picker)
+        return GLib.SOURCE_REMOVE
+
+    def _reopen_settings(self, picker: Gtk.Widget) -> bool:
+        if not self.shutting_down and self.settings_button.get_mapped():
             self.settings_button.set_active(True)
             picker.grab_focus()
         return GLib.SOURCE_REMOVE

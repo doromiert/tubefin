@@ -1,9 +1,12 @@
-"""Check real pointer/keyboard dismissal and control alignment on a private X server.
+"""Check full-app pointer/keyboard dismissal on private X11 or nested Wayland.
 
-Run with Xvfb and xdotool available, using the TubeFin development shell.
+Run in the development shell with Xvfb and xdotool on PATH. Set
+TUBEFIN_TEST_WAYLAND=1 with weston on PATH for a private compositor;
+TUBEFIN_TEST_SCALE=2 exercises its HiDPI output.
 """
 
 # ruff: noqa: E402, F401
+import atexit
 import os
 import shutil
 import subprocess
@@ -11,12 +14,22 @@ import tempfile
 import time
 from pathlib import Path
 
+test_scale = int(os.environ.get("TUBEFIN_TEST_SCALE", "1"))
 private = tempfile.TemporaryDirectory(prefix="tubefin-settings-")
 for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
     os.environ[key] = str(Path(private.name) / key)
     Path(os.environ[key]).mkdir()
 server = subprocess.Popen(
-    [shutil.which("Xvfb"), "-displayfd", "1", "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
+    [
+        shutil.which("Xvfb"),
+        "-displayfd",
+        "1",
+        "-screen",
+        "0",
+        f"{1280 * test_scale}x{900 * test_scale}x24",
+        "-nolisten",
+        "tcp",
+    ],
     stdout=subprocess.PIPE,
     stderr=subprocess.DEVNULL,
     text=True,
@@ -24,13 +37,44 @@ server = subprocess.Popen(
 os.environ.update(
     DISPLAY=":" + server.stdout.readline().strip(), GDK_BACKEND="x11", GSK_RENDERER="cairo"
 )
+atexit.register(lambda: server.poll() is None and server.terminate())
+compositor = None
+wayland = os.environ.get("TUBEFIN_TEST_WAYLAND") == "1"
+if wayland:
+    runtime = Path(private.name) / "runtime"
+    runtime.mkdir(mode=0o700)
+    os.environ["XDG_RUNTIME_DIR"] = str(runtime)
+    compositor = subprocess.Popen(
+        [
+            "weston",
+            "--backend=x11",
+            "--shell=kiosk-shell.so",
+            "--socket=tubefin-test",
+            "--width=1280",
+            "--height=900",
+            f"--scale={test_scale}",
+            "--idle-time=0",
+            "--no-config",
+            "--log=/tmp/tubefin-weston-test.log",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    atexit.register(lambda: compositor.poll() is None and compositor.terminate())
+    for _ in range(100):
+        if (runtime / "tubefin-test").exists():
+            break
+        assert compositor.poll() is None, compositor.stderr.read().decode()
+        time.sleep(0.05)
+    assert (runtime / "tubefin-test").exists(), "Nested Wayland compositor did not start"
+    os.environ.update(GDK_BACKEND="wayland", WAYLAND_DISPLAY="tubefin-test")
+
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GdkX11", "4.0")
 from gi.repository import Gdk, GdkX11, GLib, Gtk
-from tubefin.mpv_player import MpvPlayer
 
 Gtk.init()
 provider = Gtk.CssProvider()
@@ -38,20 +82,41 @@ provider.load_from_path(str(Path(__file__).resolve().parents[1] / "src/tubefin/s
 Gtk.StyleContext.add_provider_for_display(
     Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
 )
-window = Gtk.Window(title="TubeFin Settings Regression", default_width=900, default_height=700)
-stage = Gtk.Overlay(vexpand=True)
-player = MpvPlayer(lambda: None, lambda message: print(message), pointer_area=stage)
-stage.set_child(player)
+from unittest.mock import patch
+from tubefin.application import TubeFinApplication
+from tubefin.models import MediaItem
+from tubefin.widgets import ThumbnailLoader
+
+app = TubeFinApplication(f"com.neg-zero.Tubefin.SettingsSmoke{os.getpid()}")
+app.register()
+with patch.object(ThumbnailLoader, "load", lambda *_: None):
+    app.activate()
+window = app.window
+window.set_default_size(1100, 850)
+window.current_item = MediaItem("settings-fixture", "Settings regression", source="local")
+window.player_status_box.set_visible(False)
+window._show_player()
+player = window.mpv_player
+stage = player.get_parent()
 extra_control = Gtk.Button(label="Player overlay", halign=Gtk.Align.START, valign=Gtk.Align.START)
 stage.add_overlay(extra_control)
-outside_player = Gtk.Button(label="Outside player", height_request=70)
-layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-layout.append(stage)
-layout.append(outside_player)
-window.set_child(layout)
+outside_player = window.player_title
+outside_player.set_label("Outside player")
 window.present()
 loop = GLib.MainLoop()
 errors = []
+reopen_count = 0
+original_reopen = player._reopen_settings
+
+
+def checked_reopen(picker):
+    global reopen_count
+    assert not player.settings_popover.get_mapped(), "Parent must unmap before it is reopened"
+    reopen_count += 1
+    return original_reopen(picker)
+
+
+player._reopen_settings = checked_reopen
 
 
 def step(callback, delay=250):
@@ -75,18 +140,44 @@ def descendants(widget):
 
 
 def command(*args):
+    if args[0] == "mousemove":
+        args = list(args)
+        args[3] = int(args[3]) * window.get_scale_factor()
+        args[4] = int(args[4]) * window.get_scale_factor()
     subprocess.run(["xdotool", *map(str, args)], check=True)
+
+
+def surface_coordinates(native):
+    if not wayland:
+        return native.get_surface().get_xid(), 0, 0
+    surface = native.get_surface()
+    x = y = 0
+    while isinstance(surface, Gdk.Popup):
+        x += surface.get_position_x()
+        y += surface.get_position_y()
+        surface = surface.get_parent()
+    return window_xid(), x, y
+
+
+def window_xid():
+    if wayland:
+        return subprocess.check_output(
+            ["xdotool", "search", "--class", "weston"],
+            text=True,
+        ).splitlines()[-1]
+    return window.get_surface().get_xid()
 
 
 def click(widget, native):
     ok, bounds = widget.compute_bounds(native)
     assert ok
+    xid, x, y = surface_coordinates(native)
     command(
         "mousemove",
         "--window",
-        native.get_surface().get_xid(),
-        int(bounds.get_x() + bounds.get_width() / 2),
-        int(bounds.get_y() + bounds.get_height() / 2),
+        xid,
+        int(x + bounds.get_x() + bounds.get_width() / 2),
+        int(y + bounds.get_y() + bounds.get_height() / 2),
         "click",
         1,
     )
@@ -112,7 +203,7 @@ def opened():
                 "magick",
                 "import",
                 "-window",
-                str(player.settings_popover.get_surface().get_xid()),
+                str(window_xid() if wayland else player.settings_popover.get_surface().get_xid()),
                 os.environ["TUBEFIN_SETTINGS_SCREENSHOT"],
             ],
             check=True,
@@ -146,7 +237,7 @@ def escape():
 def escaped():
     assert not picker.get_visible()
     assert player.settings_popover.get_visible(), "Escape dismissed settings panel"
-    command("mousemove", "--window", window.get_surface().get_xid(), 20, 20, "click", 1)
+    command("mousemove", "--window", window_xid(), 20, 20, "click", 1)
     step(dismissed)
 
 
@@ -174,7 +265,7 @@ def selected_quality():
     assert player.quality.get_selected() == 1
     assert not picker.get_visible()
     assert player.settings_popover.get_visible()
-    command("mousemove", "--window", window.get_surface().get_xid(), 20, 20, "click", 1)
+    command("mousemove", "--window", window_xid(), 20, 20, "click", 1)
     step(selection_outside_closed)
 
 
@@ -205,7 +296,45 @@ def close_with_gear():
 def gear_closed():
     assert not player.settings_popover.get_visible(), "Quality selection trapped settings button"
     print("POINTER_ESCAPE_QUALITY_OUTSIDE_AND_GEAR_PASS", flush=True)
+    assert reopen_count >= 4, reopen_count
+    stress_open()
+
+
+stress_count = 0
+
+
+def stress_open():
+    click(player.settings_button, window)
+    step(stress_picker, delay=30)
+
+
+def stress_picker():
+    click(player.quality, player.settings_popover)
+    step(stress_dismiss, delay=30)
+
+
+def stress_dismiss():
+    click(player.option_rows["Quality"].get_first_child(), player.settings_popover)
+    step(stress_parent, delay=30)
+
+
+def stress_parent():
+    assert not picker.get_visible()
+    assert player.settings_popover.get_visible()
+    command("mousemove", "--window", window_xid(), 20, 20, "click", 1)
+    step(stress_closed, delay=30)
+
+
+def stress_closed():
+    global stress_count
+    assert not player.settings_popover.get_visible()
+    stress_count += 1
+    if stress_count < 20:
+        stress_open()
+        return
+    print("NESTED_DISMISS_20_CYCLES_UNMAP_BEFORE_REOPEN_PASS", flush=True)
     player.set_fullscreen_mode(True)
+    window._set_player_controls_sticky(False)
     move_to(extra_control)
     step(on_overlay)
 
@@ -216,7 +345,7 @@ def move_to(widget):
     command(
         "mousemove",
         "--window",
-        window.get_surface().get_xid(),
+        window_xid(),
         int(bounds.get_x() + bounds.get_width() / 2),
         int(bounds.get_y() + bounds.get_height() / 2),
     )
@@ -230,7 +359,7 @@ def on_overlay():
 
 def idle_expired():
     assert not player.controls.get_visible(), "Inside-player idle timeout did not hide controls"
-    command("mousemove", "--window", window.get_surface().get_xid(), 300, 80)
+    move_to(player.video)
     step(reentered)
 
 
@@ -274,6 +403,7 @@ def menu_closed_outside():
     assert not player.hide_controls_source
     print("POINTER_LEAVE_IMMEDIATE_INSIDE_TIMEOUT_AND_MENU_PASS", flush=True)
     player.set_fullscreen_mode(False)
+    window._player_scroll_changed(window.player_scroller.get_vadjustment())
     player.hide_controls()
     assert player.controls.get_visible(), "Windowed progress bar must stay visible"
     assert not player.hide_controls_source
@@ -296,7 +426,7 @@ def setup():
 try:
     step(setup)
     GLib.timeout_add_seconds(
-        20, lambda: (errors.append(AssertionError("UI test timed out")), loop.quit(), False)[-1]
+        40, lambda: (errors.append(AssertionError("UI test timed out")), loop.quit(), False)[-1]
     )
     loop.run()
     if errors:
@@ -304,5 +434,8 @@ try:
 finally:
     player.shutdown()
     window.destroy()
+    if compositor:
+        compositor.terminate()
+        compositor.wait(timeout=5)
     server.terminate()
     server.wait(timeout=5)
