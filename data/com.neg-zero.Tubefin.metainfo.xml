@@ -22,6 +22,9 @@
     <name>TubeFin contributors</name>
   </developer>
   <releases>
+    <release version="1.7.9" date="2026-11-30">
+      <description><p>Extend windowed playback controls across the content area and keep the video surround black without changing video geometry.</p></description>
+    </release>
     <release version="1.7.8" date="2026-11-29">
       <description>
         <p>Uses true non-measuring control overlays without video resizing or hover jitter, keeps windowed controls visible, and stabilizes sidebar dragging.</p>

@@ -233,8 +233,22 @@ def rectangle(widget, target=None):
 def layout_ready():
     global layout_before
     p = w.mpv_player
-    assert p.controls.get_parent() == p.playback_overlay, "App moved controls into document flow"
+    assert p.controls.get_parent() == w.player_playback_row, "App moved controls into document flow"
     assert p.controls.get_visible()
+    bar = rectangle(p.controls)
+    row = rectangle(w.player_playback_row)
+    assert bar[0] == row[0] and bar[2] == row[2], (bar, row)
+    assert row[2] > rectangle(p.video)[2], "Fixture must exercise pillarboxing"
+    assert w.player_playback_row.has_css_class("player-stage")
+    image_path = f"/tmp/tubefin-fullwidth-{w.get_scale_factor()}.png"
+    subprocess.run(["import", "-window", str(w.get_surface().get_xid()), image_path], check=True)
+    x, y, width, height = rectangle(w.player_playback_row, w)
+    pixel = subprocess.check_output(
+        ["magick", image_path, "-format",
+         f"%[pixel:p{{{(x + 16) * w.get_scale_factor()},{(y + height // 2) * w.get_scale_factor()}}}]",
+         "info:"], text=True,
+    ).strip()
+    assert pixel in ("srgb(0,0,0)", "srgba(0,0,0,1)", "gray(0)"), pixel
     layout_before = (rectangle(p.video), rectangle(w.player_details))
     p.controls.set_visible(False)
     later(layout_hidden)
@@ -341,7 +355,7 @@ def sidebar_sample():
         w.player_comments_panel.get_width(),
         expected,
     )
-    assert w.mpv_player.controls.get_parent() == w.mpv_player.playback_overlay
+    assert w.mpv_player.controls.get_parent() == w.player_playback_row
     assert w.mpv_player.controls.get_visible()
     move_sidebar()
 
@@ -373,8 +387,18 @@ def sticky_overlays():
 
 
 def sticky_returns():
-    assert w.mpv_player.controls.get_parent() == w.mpv_player.playback_overlay
+    assert w.mpv_player.controls.get_parent() == w.player_playback_row
     assert w.mpv_player.controls.get_visible()
+    bar = rectangle(w.mpv_player.controls)
+    row = rectangle(w.player_playback_row)
+    assert bar[0] == row[0] and bar[2] == row[2], (bar, row)
+    w.mpv_player.set_fullscreen_mode(True)
+    w._set_player_controls_sticky(False)
+    assert w.mpv_player.controls.get_parent() == w.mpv_player.playback_overlay
+    w.mpv_player.set_fullscreen_mode(False)
+    w._player_scroll_changed(w.player_scroller.get_vadjustment())
+    assert w.mpv_player.controls.get_parent() == w.player_playback_row
+    print("FULL_WIDTH_BLACK_SURROUND_AND_FULLSCREEN_PARENT_PASS", flush=True)
     print("WINDOWED_STICKY_CONTROLS_WITHOUT_LAYOUT_RESERVATION_PASS", flush=True)
     app.quit()
 

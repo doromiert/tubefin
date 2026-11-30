@@ -1974,7 +1974,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.player_scroller.set_child(player_content)
         player_column.append(self.player_scroller)
 
-        playback = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        playback = Gtk.Overlay()
+        playback.add_css_class("player-stage")
         playback.set_hexpand(True)
         stage = Gtk.Overlay()
         stage.add_css_class("player-stage")
@@ -2087,7 +2088,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         stage_frame = VideoAspectFrame(self._normal_video_height_limit)
         stage_frame.set_hexpand(True)
         stage_frame.set_child(stage)
-        playback.append(stage_frame)
+        playback.set_child(stage_frame)
 
         self.player_sidebar_width = 340
         self.player_sidebar_drag_width = self.player_sidebar_width
@@ -2315,6 +2316,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.content_overlay.add_overlay(self.player_queue_panel)
 
         self.player_playback_row = playback
+        self._set_player_controls_sticky(False)
         player_content.append(playback)
         self.player_scroller.get_vadjustment().connect("value-changed", self._player_scroll_changed)
         self.player_details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -9134,20 +9136,24 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if not self.mpv_player:
             return
         controls = self.mpv_player.controls
-        destination = self.player_controls_host if sticky else self.mpv_player.playback_overlay
+        destination = (
+            self.mpv_player.playback_overlay
+            if self.mpv_player.fullscreen_mode
+            else self.player_controls_host if sticky else self.player_playback_row
+        )
         if controls.get_parent() != destination:
             parent = controls.get_parent()
             if isinstance(parent, Gtk.Overlay):
                 parent.remove_overlay(controls)
             elif isinstance(parent, Gtk.Box):
                 parent.remove(controls)
-            if sticky:
+            if destination == self.player_controls_host:
                 controls.set_valign(Gtk.Align.FILL)
                 self.player_controls_host.append(controls)
             else:
                 controls.set_valign(Gtk.Align.END)
-                self.mpv_player.playback_overlay.add_overlay(controls)
-                self.mpv_player.playback_overlay.set_measure_overlay(controls, False)
+                destination.add_overlay(controls)
+                destination.set_measure_overlay(controls, False)
         self.player_controls_host.set_visible(sticky)
 
     def _player_is_fullscreen(self) -> bool:
@@ -9183,7 +9189,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.split_view.get_max_sidebar_width(),
             self.split_view.get_sidebar_width_fraction(),
         )
-        self._set_player_controls_sticky(False)
         self.fullscreen()
         self.sidebar_page.set_visible(False)
         self.header_overlay.set_visible(False)
@@ -9207,6 +9212,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             )
         )
         self.mpv_player.set_fullscreen_mode(True)
+        self._set_player_controls_sticky(False)
         self._update_transport_buttons()
 
     def _set_fullscreen_swipe_progress(self, progress: float) -> None:
