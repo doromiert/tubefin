@@ -36,7 +36,7 @@ let
 in
 python.pkgs.buildPythonApplication {
   pname = "tubefin";
-  version = "1.7.10";
+  version = "1.7.11";
   pyproject = true;
 
   src = ./.;

@@ -22,6 +22,9 @@
     <name>TubeFin contributors</name>
   </developer>
   <releases>
+    <release version="1.7.11" date="2026-12-07">
+      <description><p>Open YouTube video and playlist links from the desktop, command line or tubefin URI scheme, forwarding them to the existing window.</p></description>
+    </release>
     <release version="1.7.10" date="2026-11-30">
       <description><p>Separates nested picker dismissal from settings popup recreation to avoid a Wayland popup teardown race while preserving outside-click dismissal.</p></description>
     </release>

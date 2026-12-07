@@ -202,3 +202,14 @@ from Galeria's media-only HDR work; its source-license attribution is retained i
 
 TubeFin is not affiliated with YouTube, Google, or Jellyfin.
 
+
+Open YouTube video and playlist links from the desktop with:
+
+```sh
+xdg-open 'tubefin:https://www.youtube.com/watch?v=YpPxGsELTgU'
+tubefin 'https://youtu.be/YpPxGsELTgU'
+```
+
+Links are forwarded to the existing TubeFin window. TubeFin also appears as an
+Open With choice for HTTP(S) links; your default web browser stays unchanged.
+The ZenOS program module registers the `tubefin:` scheme.

@@ -69,6 +69,35 @@ class YouTubeServiceTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(YouTubeService.video_id_from_url(value))
 
+    def test_external_video_uris(self) -> None:
+        for uri in (
+            "https://youtu.be/YpPxGsELTgU",
+            "https://www.youtube.com/shorts/YpPxGsELTgU",
+            "tubefin:https://youtu.be/YpPxGsELTgU",
+            "tubefin://youtu.be/YpPxGsELTgU",
+            "tubefin:///https:/youtu.be/YpPxGsELTgU",
+            "tubefin://watch?v=YpPxGsELTgU",
+        ):
+            with self.subTest(uri=uri):
+                item = YouTubeService.item_from_uri(uri)
+                self.assertEqual(item.id, "YpPxGsELTgU")
+                self.assertEqual(item.source, "youtube")
+                self.assertEqual(item.payload["webpage_url"],
+                                 "https://www.youtube.com/watch?v=YpPxGsELTgU")
+
+    def test_external_playlist_and_untrusted_uris(self) -> None:
+        item = YouTubeService.item_from_uri("tubefin:https://youtube.com/playlist?list=PL-example")
+        self.assertEqual(item.source, "youtube-playlist")
+        self.assertEqual(item.id, "PL-example")
+        for uri in (
+            "file:///tmp/video.mp4", "javascript://youtube.com/watch?v=YpPxGsELTgU",
+            "https://youtube.com.evil.example/watch?v=YpPxGsELTgU",
+            "tubefin:https://example.com/watch?v=YpPxGsELTgU", "tubefin:",
+            "https://[broken/watch?v=YpPxGsELTgU",
+        ):
+            with self.subTest(uri=uri), self.assertRaises(ValueError):
+                YouTubeService.item_from_uri(uri)
+
     @patch("subprocess.run")
     def test_browser_session_is_passed_to_ytdlp(self, run: object) -> None:
         run.return_value = SimpleNamespace(  # type: ignore[attr-defined]

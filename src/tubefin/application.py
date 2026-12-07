@@ -11545,7 +11545,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
 class TubeFinApplication(Adw.Application):
     def __init__(self, application_id: str = APP_ID) -> None:
-        super().__init__(application_id=application_id, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        super().__init__(application_id=application_id, flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.window: TubeFinWindow | None = None
 
     def do_startup(self) -> None:
@@ -11572,6 +11572,17 @@ class TubeFinApplication(Adw.Application):
             shortcuts.connect("activate", lambda *_: self.window.show_shortcuts())
             self.window.add_action(shortcuts)
         self.window.present()
+
+    def do_open(self, files: list[Gio.File], _n_files: int, _hint: str) -> None:
+        self.do_activate()
+        assert self.window is not None
+        for file in files:
+            try:
+                item = YouTubeService.item_from_uri(file.get_uri())
+            except ValueError as error:
+                self.window.toast_overlay.add_toast(Adw.Toast(title=str(error)))
+            else:
+                self.window._activate_item(item)
 
     def _add_action(self, name: str, callback: Callable[..., None]) -> None:
         action = Gio.SimpleAction.new(name, None)

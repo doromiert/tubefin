@@ -190,6 +190,48 @@ class YouTubeService:
         return playlist_id or None
 
     @classmethod
+    def item_from_uri(cls, uri: str) -> MediaItem:
+        uri = uri.strip()
+        scheme, separator, target = uri.partition(":")
+        if separator and scheme.casefold() == "tubefin":
+            uri = target.lstrip("/")
+            # GFile canonicalizes opaque tubefin:https:// links as /https:/.
+            if uri.startswith(("https:/", "http:/")):
+                nested_scheme, _, nested_path = uri.partition(":")
+                uri = nested_scheme + "://" + nested_path.lstrip("/")
+            if uri.startswith("watch?"):
+                uri = "www.youtube.com/" + uri
+            if not uri.startswith(("https://", "http://")):
+                uri = "https://" + uri
+        try:
+            if urllib.parse.urlsplit(uri).scheme not in {"http", "https"}:
+                raise ValueError
+            video_id = cls.video_id_from_url(uri)
+            if video_id:
+                return MediaItem(
+                    id=video_id,
+                    title="YouTube video",
+                    subtitle="YouTube",
+                    source="youtube",
+                    thumbnail_url=f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                    payload={"webpage_url": f"https://www.youtube.com/watch?v={video_id}"},
+                )
+            playlist_id = cls.playlist_id_from_url(uri)
+            if playlist_id:
+                return MediaItem(
+                    id=playlist_id,
+                    title="YouTube playlist",
+                    source="youtube-playlist",
+                    payload={
+                        "webpage_url": "https://www.youtube.com/playlist?"
+                        + urllib.parse.urlencode({"list": playlist_id})
+                    },
+                )
+        except ValueError:
+            pass
+        raise ValueError("Open a YouTube video or playlist link in TubeFin")
+
+    @classmethod
     def playable_playlist_url(cls, value: str) -> str:
         """Keep radio playlists attached to a seed video instead of /playlist."""
         playlist_id = cls.playlist_id_from_url(value)
