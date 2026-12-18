@@ -41,4 +41,6 @@ package() {
     "$pkgdir/usr/share/metainfo/com.neg-zero.Tubefin.metainfo.xml"
   install -Dm644 data/com.neg-zero.Tubefin.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.neg-zero.Tubefin.svg"
+  install -Dm644 data/com.neg-zero.Tubefin-symbolic.svg \
+    "$pkgdir/usr/share/icons/hicolor/symbolic/apps/com.neg-zero.Tubefin-symbolic.svg"
 }

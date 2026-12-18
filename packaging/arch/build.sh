@@ -19,6 +19,8 @@ install -Dm644 "$repository_root/data/com.neg-zero.Tubefin.metainfo.xml" \
   "$package_root/usr/share/metainfo/com.neg-zero.Tubefin.metainfo.xml"
 install -Dm644 "$repository_root/data/com.neg-zero.Tubefin.svg" \
   "$package_root/usr/share/icons/hicolor/scalable/apps/com.neg-zero.Tubefin.svg"
+install -Dm644 "$repository_root/data/com.neg-zero.Tubefin-symbolic.svg" \
+  "$package_root/usr/share/icons/hicolor/symbolic/apps/com.neg-zero.Tubefin-symbolic.svg"
 
 size=$(du -sb "$package_root" | cut -f1)
 cat > "$package_root/.PKGINFO" <<EOF

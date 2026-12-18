@@ -544,6 +544,14 @@ class YouTubeService:
             ),
             "",
         )
+        published = text(renderer.get("publishedTimeText"))
+        timestamp = None
+        if published:
+            # Search supplies relative ages, like the channel and Home feeds.
+            with suppress(ImportError, AttributeError, ValueError, TypeError):
+                from yt_dlp.extractor.youtube import YoutubeTabIE
+
+                timestamp = YoutubeTabIE()._parse_time_text(published, report_failure=False)
         duration_text = text(renderer.get("lengthText"))
         duration = 0
         try:
@@ -562,6 +570,7 @@ class YouTubeService:
                 "webpage_url": f"https://www.youtube.com/watch?v={video_id}",
                 "channel_id": channel_id,
                 "channel_url": urllib.parse.urljoin("https://www.youtube.com", channel_path),
+                **({"timestamp": timestamp} if timestamp else {}),
                 "channel_avatar_url": avatar,
             },
         )
@@ -693,7 +702,7 @@ class YouTubeService:
             # channel URLs, and avatars that flat history entries omit.
             arguments += ["--skip-download"]
         else:
-            arguments += ["--flat-playlist"]
+            arguments += ["--flat-playlist", "--extractor-args", "youtubetab:approximate_date"]
         arguments += [
             "--playlist-start",
             str(max(1, start)),
@@ -2049,6 +2058,8 @@ class YouTubeService:
             "--dump-single-json",
             "--flat-playlist",
             "--no-warnings",
+            "--extractor-args",
+            "youtubetab:approximate_date",
             "--playlist-start",
             str(start),
             "--playlist-end",
@@ -2109,6 +2120,8 @@ class YouTubeService:
             "--dump-single-json",
             "--flat-playlist",
             "--no-warnings",
+            "--extractor-args",
+            "youtubetab:approximate_date",
             "--playlist-end",
             "1",
             channel_url.rstrip("/") + "/videos",
@@ -2420,6 +2433,7 @@ class YouTubeService:
                     {
                         "id": video_id,
                         "title": snippet.get("title"),
+                        "upload_date": snippet.get("publishedAt"),
                         "channel": snippet.get("channelTitle"),
                         "channel_id": snippet.get("channelId"),
                         "channel_url": (
@@ -2495,6 +2509,11 @@ class YouTubeService:
                 "webpage_url": webpage_url,
                 "channel_id": entry.get("channel_id"),
                 "channel_url": entry.get("channel_url") or entry.get("uploader_url"),
+                **{
+                    key: entry[key]
+                    for key in ("upload_date", "release_date", "timestamp", "release_timestamp")
+                    if entry.get(key)
+                },
             },
         )
 
@@ -3401,6 +3420,9 @@ class RecommendationFeed:
             from yt_dlp import YoutubeDL
             with YoutubeDL({
                 "cookiefile": cookie_path, "extract_flat": True,
+                # The feed carries relative ages. Ask yt-dlp to parse those
+                # without resolving a separate watch page for every video.
+                "extractor_args": {"youtubetab": {"approximate_date": ["true"]}},
                 "lazy_playlist": True, "quiet": True, "no_warnings": True,
                 "socket_timeout": 10, "retries": 1, "extractor_retries": 1,
             }) as client:

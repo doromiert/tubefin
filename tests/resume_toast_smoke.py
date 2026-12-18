@@ -38,6 +38,9 @@ class Smoke(TubeFinApplication):
 
 
 def check():
+    if app._loading:
+        return GLib.SOURCE_CONTINUE
+
     from unittest.mock import Mock
 
     from tubefin.models import MediaItem, ResolvedStream, StreamVariant
@@ -97,8 +100,8 @@ def check():
 
 
 failures = []
-GLib.timeout_add(5000, lambda: (app.quit(), False)[1])
-app = Smoke("com.neg-zero.Tubefin.Smoke" + str(os.getpid()))
+GLib.timeout_add(5000, lambda: (failures.append("timeout"), app.quit(), False)[-1])
+app = Smoke("com.neg-zero.Tubefin.Smoke" + str(os.getpid()), defer_setup=True)
 try:
     app.run([])
 finally:

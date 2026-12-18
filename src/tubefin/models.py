@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -26,6 +27,34 @@ class MediaItem:
         if hours:
             return f"{hours}:{minutes:02d}:{seconds:02d}"
         return f"{minutes}:{seconds:02d}"
+
+    @property
+    def publication_label(self) -> str:
+        return self.publication_badge[0]
+
+    @property
+    def publication_badge(self) -> tuple[str, bool]:
+        """Return the date label and whether the feed supplied only an estimate."""
+        for key in ("upload_date", "release_date", "PremiereDate"):
+            raw = str(self.payload.get(key) or "").strip()
+            if not raw:
+                continue
+            try:
+                published = date.fromisoformat(raw[:10])
+            except ValueError:
+                continue
+            return f"{published.day} {published:%b %Y}", False
+        for key in ("release_timestamp", "timestamp"):
+            stamp = self.payload.get(key)
+            if not stamp:
+                continue
+            try:
+                published = datetime.fromtimestamp(float(stamp), UTC).date()
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+            return f"{published.day} {published:%b %Y}", key == "timestamp"
+        year = str(self.payload.get("ProductionYear") or "")
+        return (year if len(year) == 4 and year.isdigit() else ""), False
 
 
 @dataclass(slots=True)

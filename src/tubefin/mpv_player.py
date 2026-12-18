@@ -13,7 +13,11 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from fractions import Fraction
+from math import ceil, floor
+from urllib.parse import urlparse
 
 import gi
 import mpv
@@ -60,14 +64,6 @@ _LANGUAGE_CODES = {
     "ukrainian": "uk",
 }
 
-_libegl = ctypes.CDLL("libEGL.so.1")
-_egl_get_proc_address = _libegl.eglGetProcAddress
-_egl_get_proc_address.restype = ctypes.c_void_p
-_egl_get_proc_address.argtypes = [ctypes.c_char_p]
-
-_libgl = ctypes.CDLL("libGL.so.1")
-_gl_get_integer = _libgl.glGetIntegerv
-_gl_get_integer.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_int)]
 _gl_framebuffer_binding = 0x8CA6
 
 
@@ -91,31 +87,122 @@ def _display_parameters() -> dict[str, int]:
     return {}
 
 
+class _SoftwareRenderer:
+    """Render into a single reusable buffer off the GTK thread when GL fails."""
+
+    def __init__(self, player: mpv.MPV, redraw: Callable, on_error: Callable) -> None:
+        self.context = mpv.MpvRenderContext(player, "sw")
+        self.redraw = redraw
+        self.on_error = on_error
+        self.texture: Gdk.Texture | None = None
+        self.size = (0, 0)
+        self.stopping = False
+        self.redraw_pending = False
+        self.wake = threading.Event()
+        self.context.update_cb = self.wake.set
+        self.worker = threading.Thread(target=self._run, daemon=True, name="libmpv-software")
+        self.worker.start()
+
+    def resize(self, width: int, height: int) -> None:
+        # Bound CPU and copy costs on large and HiDPI screens.
+        scale = min(1.0, (1920 * 1080 / max(1, width * height)) ** 0.5)
+        size = (round(width * scale), round(height * scale))
+        if self.size != size:
+            self.size = size
+            self.wake.set()
+
+    def stop(self) -> None:
+        self.stopping = True
+        self.wake.set()
+
+    def _run(self) -> None:
+        try:
+            previous_size = None
+            while True:
+                self.wake.wait()
+                self.wake.clear()
+                if self.stopping:
+                    break
+                width, height = self.size
+                if not width or not height:
+                    self.context.render(skip_rendering=True, block_for_target_time=False)
+                    continue
+                if previous_size != (width, height):
+                    previous_size = (width, height)
+                    stride = (width * 4 + 63) & ~63
+                    pixels = ctypes.create_string_buffer(stride * height + 63)
+                    address = (ctypes.addressof(pixels) + 63) & ~63
+                    # python-mpv 1.0.8 lacks the software parameters from
+                    # mpv/render.h. Keep their backing storage alive for render.
+                    values = {
+                        12: ctypes.c_int(0),  # BLOCK_FOR_TARGET_TIME
+                        17: (ctypes.c_int * 2)(width, height),  # SW_SIZE
+                        18: ctypes.create_string_buffer(b"bgr0"),  # SW_FORMAT
+                        19: ctypes.c_size_t(stride),  # SW_STRIDE
+                    }
+                    params = (mpv.MpvRenderParam * 6)()
+                    for param, (key, value) in zip(params, values.items(), strict=False):
+                        param.type_id = key
+                        param.data = ctypes.addressof(value)
+                    params[4].type_id = 20  # SW_POINTER, followed by a zero terminator
+                    params[4].data = address
+                mpv.backend.mpv_render_context_render(self.context.handle, params)
+                data = GLib.Bytes.new(ctypes.string_at(address, stride * height))
+                self.texture = Gdk.MemoryTexture.new(
+                    width, height, Gdk.MemoryFormat.B8G8R8X8, data, stride
+                )
+                # GTK only needs the most recent complete frame.
+                if not self.redraw_pending:
+                    self.redraw_pending = True
+                    GLib.idle_add(self._redraw)
+        except Exception as error:
+            if not self.stopping:
+                logger.exception("Software video rendering failed")
+                GLib.idle_add(self.on_error, f"Software video rendering failed. ({error})")
+        finally:
+            self.context.update_cb = None
+            self.context.free()
+
+    def _redraw(self) -> bool:
+        self.redraw_pending = False
+        if not self.stopping:
+            self.redraw()
+        return GLib.SOURCE_REMOVE
+
+
 class MpvGLArea(Gtk.GLArea):
     def __init__(self, player: mpv.MPV, on_error: Callable[[str], None]) -> None:
         super().__init__(auto_render=False, hexpand=True, vexpand=True)
         self.player = player
         self.on_error = on_error
         self.context: mpv.MpvRenderContext | None = None
+        self.software: _SoftwareRenderer | None = None
         self.render_generation = 0
         self.render_error_reported = False
         self.framebuffer = ctypes.c_int()
         self.hdr = False
-        self.proc_address = mpv.MpvGlGetProcAddressFn(
-            lambda _instance, name: _egl_get_proc_address(name)
-        )
+        self.nearest = False
         self.connect("realize", self._realize)
+        self.connect("unmap", self._unmap)
         self.connect("unrealize", self._unrealize)
         self.connect("render", self._render)
 
     def _realize(self, _area: Gtk.GLArea) -> None:
+        if self.software:
+            return
         self.make_current()
         self.render_generation += 1
         generation = self.render_generation
         if error := self.get_error():
-            self._report_render_error(error)
+            self._use_software(error)
             return
         try:
+            get_proc = ctypes.CDLL("libEGL.so.1").eglGetProcAddress
+            get_proc.restype = ctypes.c_void_p
+            get_proc.argtypes = [ctypes.c_char_p]
+            self.proc_address = mpv.MpvGlGetProcAddressFn(lambda _instance, name: get_proc(name))
+            self.gl_get_integer = ctypes.CDLL("libGL.so.1").glGetIntegerv
+            self.gl_get_integer.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_int)]
             self.context = mpv.MpvRenderContext(
                 self.player,
                 "opengl",
@@ -123,8 +210,7 @@ class MpvGLArea(Gtk.GLArea):
                 **_display_parameters(),
             )
         except Exception as error:
-            logger.exception("Could not create the libmpv OpenGL render context")
-            self._report_render_error(error)
+            self._use_software(error)
             return
         self.context.update_cb = lambda: GLib.idle_add(
             self._queue_render,
@@ -132,15 +218,39 @@ class MpvGLArea(Gtk.GLArea):
             priority=GLib.PRIORITY_HIGH_IDLE,
         )
 
-    def _report_render_error(self, error: object) -> None:
-        if self.render_error_reported:
+    def _use_software(self, error: object) -> None:
+        logger.warning("OpenGL unavailable (%s), using software video output", error)
+        try:
+            self.software = _SoftwareRenderer(self.player, self.queue_draw, self.on_error)
+        except Exception as fallback_error:
+            logger.exception("Could not create the libmpv software render context")
+            if not self.render_error_reported:
+                self.render_error_reported = True
+                GLib.idle_add(self.on_error, f"Video output is unavailable. ({fallback_error})")
+
+    def do_snapshot(self, snapshot: Gtk.Snapshot) -> None:
+        if not self.software:
+            Gtk.GLArea.do_snapshot(self, snapshot)
             return
-        self.render_error_reported = True
-        GLib.idle_add(
-            self.on_error,
-            "OpenGL video output is unavailable. Check the graphics driver "
-            f"or try an X11 session. ({error})",
-        )
+        scale = self.get_scale_factor()
+        width, height = self.get_width() * scale, self.get_height() * scale
+        self.software.resize(width, height)
+        texture = self.software.texture
+        if texture:
+            # GSK applies the requested filter only within the node's bounds.
+            # Work in output pixels so no subsequent linear upscale softens it.
+            snapshot.save()
+            snapshot.scale(1 / scale, 1 / scale)
+            bounds = Graphene.Rect().init(0, 0, width, height)
+            if self.nearest and (texture.get_width(), texture.get_height()) != (width, height):
+                snapshot.append_scaled_texture(texture, Gsk.ScalingFilter.NEAREST, bounds)
+            else:
+                snapshot.append_texture(texture, bounds)
+            snapshot.restore()
+
+    def _unmap(self, _area: Gtk.GLArea) -> None:
+        if self.software:
+            self.software.resize(0, 0)
 
     def _unrealize(self, _area: Gtk.GLArea) -> None:
         self.release_context()
@@ -162,11 +272,13 @@ class MpvGLArea(Gtk.GLArea):
     def _render(self, _area: Gtk.GLArea, _context: object) -> bool:
         if not self.context:
             return False
+        # Match the entire framebuffer allocated by GtkGLArea. VideoSurface
+        # already compensated for the integer scale in the widget allocation.
         width = self.get_width() * self.get_scale_factor()
         height = self.get_height() * self.get_scale_factor()
         if width <= 0 or height <= 0 or self.get_error():
             return False
-        _gl_get_integer(_gl_framebuffer_binding, self.framebuffer)
+        self.gl_get_integer(_gl_framebuffer_binding, self.framebuffer)
         self.context.render(
             flip_y=True,
             block_for_target_time=False,
@@ -181,13 +293,14 @@ class MpvGLArea(Gtk.GLArea):
 
 
 class VideoSurface(Gtk.Box):
-    """Keep media bounds integral in both Wayland and physical pixels."""
+    """Map one GL framebuffer pixel to one output pixel at fractional scales."""
 
-    def __init__(self, child: Gtk.Widget) -> None:
+    def __init__(self, child: Gtk.GraphicsOffload) -> None:
         super().__init__(hexpand=True, vexpand=True)
         self.child = child
         self.set_layout_manager(None)
         self.append(child)
+        child.connect("notify::enabled", lambda *_: self.queue_allocate())
         self.origin = None
         self.add_tick_callback(self._geometry_changed)
 
@@ -206,27 +319,44 @@ class VideoSurface(Gtk.Box):
         return 0, 0, -1, -1
 
     def do_size_allocate(self, width, height, baseline):
-        from fractions import Fraction
-        from math import ceil, floor
         native = self.get_native()
         # Keep a windowed video clear of the toplevel's rounded corner clip.
         inset = 0 if self.get_root() and self.get_root().is_fullscreen() else 12
-        x = y = inset
         width = max(1, width - inset * 2)
         height = max(1, height - inset * 2)
+        buffer_scale = self.get_scale_factor()
+        scale = buffer_scale
+        ox = oy = 0
         if native and native.get_surface():
-            step = Fraction(native.get_surface().get_scale()).limit_denominator(120).denominator
+            scale = native.get_surface().get_scale()
             ok, bounds = self.compute_bounds(native)
             dx, dy = native.get_surface_transform()
             ox, oy = (bounds.get_x() + dx, bounds.get_y() + dy) if ok else (dx, dy)
-            right = ox + inset + width
-            bottom = oy + inset + height
-            x = ceil((ox + inset) / step - 1e-7) * step - ox
-            y = ceil((oy + inset) / step - 1e-7) * step - oy
-            width = max(step, floor(right / step + 1e-7) * step - ox - x)
-            height = max(step, floor(bottom / step + 1e-7) * step - oy - y)
-        transform = Gsk.Transform.new().translate(Graphene.Point().init(x, y))
-        self.child.allocate(round(width), round(height), baseline, transform)
+
+        # GtkGLArea always allocates its texture at the *integer* GTK scale.
+        # At 150%, a fullscreen 2560×1440 area would render at 5120×2880,
+        # then be filtered back to 4K. Allocate 1920×1080 at 2× and restore
+        # the logical bounds with a transform, so mpv scales the video once.
+        ratio = buffer_scale / scale
+        offload = self.child.get_enabled() == Gtk.GraphicsOffloadEnabled.ENABLED
+        if offload:
+            # Wayland subsurfaces require integral logical AND device bounds.
+            step = Fraction(scale).limit_denominator(120).denominator
+            x = ceil((ox + inset) / step - 1e-7) * step
+            y = ceil((oy + inset) / step - 1e-7) * step
+            width = max(step, floor((ox + inset + width) / step + 1e-7) * step - x)
+            height = max(step, floor((oy + inset + height) / step + 1e-7) * step - y)
+        else:
+            x = round((ox + inset) * scale) / scale
+            y = round((oy + inset) * scale) / scale
+        transform = Gsk.Transform.new().translate(Graphene.Point().init(x - ox, y - oy))
+        child_width = max(1, round(width / ratio))
+        child_height = max(1, round(height / ratio))
+        if offload:
+            transform = transform.scale(width / child_width, height / child_height)
+        elif ratio != 1:
+            transform = transform.scale(ratio, ratio)
+        self.child.allocate(child_width, child_height, baseline, transform)
 
     def do_snapshot(self, snapshot):
         self.snapshot_child(self.child, snapshot)
@@ -266,7 +396,7 @@ class ChapterSeekBar(Gtk.DrawingArea):
         return self.position
 
     def set_range(self, _minimum: float, maximum: float) -> None:
-        self.duration = max(1.0, float(maximum))
+        self.duration = float(maximum) if maximum > 0 else 1.0
         self.position = min(self.position, self.duration)
         self.queue_draw()
 
@@ -473,6 +603,11 @@ class MpvPlayer(Gtk.Box):
         self.seeking = False
         self.should_play = False
         self.shutting_down = False
+        self.load_generation = 0
+        self.submitted_generation = -1
+        self.file_setup = ThreadPoolExecutor(max_workers=1, thread_name_prefix="libmpv-load")
+        self.at_end = False
+        self.replay_queue: Callable[[], None] | None = None
         self.last_position = 0.0
         self.last_duration = 0.0
         self.last_paused = True
@@ -530,9 +665,11 @@ class MpvPlayer(Gtk.Box):
             demuxer_max_bytes="32MiB",
             audio_client_name="TubeFin",
         )
-        self.default_scalers = {name: self.player[name] for name in ("scale", "cscale", "dscale")}
-        self._apply_scaling()
         self.video = MpvGLArea(self.player, self.on_error)
+        self.default_scalers = {
+            name: self.player[name] for name in ("scale", "cscale", "dscale", "sws-scaler")
+        }
+        self._apply_scaling()
         click = Gtk.GestureClick(button=1)
         click.connect("released", self._video_clicked)
         self.video.add_controller(click)
@@ -557,6 +694,13 @@ class MpvPlayer(Gtk.Box):
         self.fullscreen_transport.set_valign(Gtk.Align.CENTER)
         self.fullscreen_transport.set_visible(False)
         self.video_overlay.add_overlay(self.fullscreen_transport)
+        self.replay_button = Gtk.Button(
+            label="Replay Video", halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, visible=False
+        )
+        self.replay_button.add_css_class("pill")
+        self.replay_button.add_css_class("suggested-action")
+        self.replay_button.connect("clicked", lambda *_: self._replay())
+        self.video_overlay.add_overlay(self.replay_button)
         self.fullscreen_swipe_indicator = Gtk.Image.new_from_icon_name(
             "go-down-symbolic"
         )
@@ -599,6 +743,18 @@ class MpvPlayer(Gtk.Box):
         (pointer_area or self.playback_overlay).add_controller(motion)
         self._observe()
 
+    @staticmethod
+    def new_play_button() -> Gtk.Button:
+        def sync_icon(button: Gtk.Button, _prop: object) -> None:
+            if button.get_icon_name() == "view-refresh-symbolic":
+                button.add_css_class("replay")
+            else:
+                button.remove_css_class("replay")
+
+        button = Gtk.Button()
+        button.connect("notify::icon-name", sync_icon)
+        return button
+
     def _build_controls(self) -> Gtk.Widget:
         controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         controls.add_css_class("mpv-controls")
@@ -609,9 +765,9 @@ class MpvPlayer(Gtk.Box):
             "clicked", lambda *_: self.on_previous and self.on_previous()
         )
         controls.append(self.previous_button)
-        self.play_button = Gtk.Button(icon_name="media-playback-pause-symbolic")
-        self.play_button.set_tooltip_text("Play or pause")
-        self.play_button.connect("clicked", lambda *_: self.player.command_async("cycle", "pause"))
+        self.play_button = self.new_play_button()
+        self._update_play_button()
+        self.play_button.connect("clicked", lambda *_: self.toggle_pause())
         controls.append(self.play_button)
         self.next_button = Gtk.Button(
             icon_name="media-skip-forward-symbolic", tooltip_text="Next"
@@ -718,7 +874,7 @@ class MpvPlayer(Gtk.Box):
         )
         self.mute_button.add_css_class("square-button")
         self.mute_button.set_size_request(36, 36)
-        self.mute_button.connect("clicked", lambda *_: self._toggle_mute())
+        self.mute_button.connect("clicked", lambda *_: self.toggle_mute())
         self.volume_control = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL, spacing=8
         )
@@ -784,9 +940,20 @@ class MpvPlayer(Gtk.Box):
             transfer = (params or {}).get("gamma")
             GLib.idle_add(self._set_video_hdr, transfer in {"pq", "hlg"})
 
+        # With keep-open, mpv holds the last frame and pauses instead of
+        # emitting end-file. Associate its EOF updates with the loaded file.
+        loaded_generation = -1
+
         @self.player.event_callback("file-loaded")
         def file_loaded(_event: object) -> None:
-            GLib.idle_add(self._file_loaded)
+            nonlocal loaded_generation
+            loaded_generation = self.submitted_generation
+            GLib.idle_add(self._file_loaded, loaded_generation)
+
+        @self.player.property_observer("eof-reached")
+        def eof_changed(_name: str, reached: bool | None) -> None:
+            if reached is not None:
+                GLib.idle_add(self._sync_eof, loaded_generation, reached)
 
         @self.player.event_callback("end-file")
         def end_file(event: object) -> None:
@@ -795,8 +962,6 @@ class MpvPlayer(Gtk.Box):
                 message = mpv.ErrorCode.exception_for_ec(data.error)
                 message = str(message or "unknown playback error")
                 GLib.idle_add(self.on_error, message)
-            elif data.reason == mpv.MpvEventEndFile.EOF and self.on_ended:
-                GLib.idle_add(self.on_ended)
 
         @self.player.property_observer("pause")
         def pause_changed(_name: str, paused: bool) -> None:
@@ -815,7 +980,10 @@ class MpvPlayer(Gtk.Box):
             return GLib.SOURCE_REMOVE
         # Stock GTK keeps its normal SDR fallback. The packaged runtime exposes
         # an explicit per-video PQ/float16 property, never an HDR window toggle.
-        hdr = hdr and self.video.find_property("media-hdr") is not None
+        hdr = (
+            hdr and self.video.software is None
+            and self.video.find_property("media-hdr") is not None
+        )
         if self.video.hdr == hdr:
             return GLib.SOURCE_REMOVE
         self.video.hdr = hdr
@@ -904,6 +1072,8 @@ class MpvPlayer(Gtk.Box):
         if self.shutting_down:
             return
         self.should_play = False
+        self.load_generation += 1
+        self._set_at_end(False)
         with suppress(mpv.ShutdownError):
             self.player.command_async("stop")
 
@@ -912,10 +1082,16 @@ class MpvPlayer(Gtk.Box):
             return
         self.shutting_down = True
         self.should_play = False
+        software = self.video.software
+        if software:
+            software.stop()
         self.video.release_context()
         player = self.player
 
         def terminate() -> None:
+            self.file_setup.shutdown(wait=True, cancel_futures=True)
+            if software:
+                software.worker.join()
             with suppress(mpv.ShutdownError):
                 player.terminate()
 
@@ -924,6 +1100,9 @@ class MpvPlayer(Gtk.Box):
         ).start()
 
     def toggle_pause(self) -> None:
+        if self.at_end:
+            self._replay()
+            return
         if not self.shutting_down:
             with suppress(mpv.ShutdownError):
                 self.player.command_async("cycle", "pause")
@@ -954,6 +1133,9 @@ class MpvPlayer(Gtk.Box):
             self.pending_seek = max(0, seconds)
 
     def set_paused(self, paused: bool) -> None:
+        if self.at_end and not paused:
+            self._replay()
+            return
         if not self.shutting_down:
             with suppress(mpv.ShutdownError):
                 self.player.command_async("set", "pause", "yes" if paused else "no")
@@ -1050,7 +1232,7 @@ class MpvPlayer(Gtk.Box):
             self.hide_controls()
             return
         self.controls.set_visible(True)
-        self.fullscreen_transport.set_visible(self.fullscreen_mode)
+        self.fullscreen_transport.set_visible(self.fullscreen_mode and not self.at_end)
         self._sync_chapter_label()
         if self.on_controls_visibility:
             self.on_controls_visibility(True)
@@ -1351,8 +1533,8 @@ class MpvPlayer(Gtk.Box):
             self.on_ready()
         return GLib.SOURCE_REMOVE
 
-    def _file_loaded(self) -> bool:
-        if self.shutting_down:
+    def _file_loaded(self, generation: int) -> bool:
+        if self.shutting_down or generation != self.load_generation:
             return GLib.SOURCE_REMOVE
         if self.should_play:
             with suppress(mpv.ShutdownError):
@@ -1367,21 +1549,53 @@ class MpvPlayer(Gtk.Box):
         return self._ready()
 
     def _load_url(self, url: str, headers: dict[str, str], audio_url: str = "") -> None:
+        if self.shutting_down:
+            return
+        self.load_generation += 1
+        generation = self.load_generation
+        self._set_at_end(False)
         self.original_audio_id = ""
         self.external_audio_ids.clear()
-        self.player.http_header_fields = [f"{name}: {value}" for name, value in headers.items()]
-        from urllib.parse import urlparse
+        fields = [f"{name}: {value}" for name, value in headers.items()]
         host = urlparse(url).hostname or ""
         # Googlevideo rejects open-ended byte ranges; keep every request bounded.
-        self.player.stream_lavf_o = (
+        options = (
             {"request_size": "262144", "short_seek_size": "262144"}
             if host.endswith(".googlevideo.com") else {}
         )
-        self.player.audio_files = [audio_url] if audio_url else []
         start = max(0.0, self.pending_seek or 0.0)
-        self.player.command_async("loadfile", url, "replace", -1, f"start={start}")
         self.pending_seek = None
-        self.player.command_async("set", "pause", "no")
+
+        def start_file(error: str = "") -> bool:
+            if self.shutting_down or generation != self.load_generation:
+                return GLib.SOURCE_REMOVE
+            if error:
+                self.on_error(error)
+                return GLib.SOURCE_REMOVE
+            # A local file can reach mpv before the opening revealer maps the
+            # GLArea. libmpv needs its render context when it selects a video track.
+            if not self.video.get_realized() and self.get_root():
+                self.video.realize()
+            self.submitted_generation = generation
+            self.player.command_async("loadfile", url, "replace", -1, f"start={start}")
+            self.player.command_async("set", "pause", "no")
+            return GLib.SOURCE_REMOVE
+
+        def configure() -> None:
+            if self.shutting_down or generation != self.load_generation:
+                return
+            try:
+                self.player.http_header_fields = fields
+                self.player.stream_lavf_o = options
+                self.player.audio_files = [audio_url] if audio_url else []
+            except Exception as error:
+                GLib.idle_add(start_file, str(error))
+            else:
+                GLib.idle_add(start_file)
+
+        # These synchronous properties can wait for GTK to present the previous
+        # frame. Set them in order off the UI thread, even during rapid skips.
+        self.file_setup.submit(configure)
 
     def _set_options(self) -> None:
         self._set_quality_options()
@@ -1609,12 +1823,15 @@ class MpvPlayer(Gtk.Box):
         return score
 
     def _apply_scaling(self) -> None:
+        nearest = self.scaling_mode == "nearest"
         for option, default in self.default_scalers.items():
             # mpv exposes an unset/inherited chroma scaler as the integer zero.
-            value = (
-                "nearest" if self.scaling_mode == "nearest" else ("" if default == 0 else default)
-            )
+            value = "" if default == 0 else default
+            if nearest:
+                value = "point" if option == "sws-scaler" else "nearest"
             self.player.command_async("set", option, value)
+        self.video.nearest = nearest
+        self.video.queue_draw()
 
     def _scaling_changed(self, dropdown: Gtk.DropDown, _property: object) -> None:
         self.scaling_mode = "nearest" if dropdown.get_selected() == 1 else "default"
@@ -1663,19 +1880,72 @@ class MpvPlayer(Gtk.Box):
             return True
         return False
 
-    def _toggle_mute(self) -> None:
+    def toggle_mute(self) -> None:
         if self.volume.get_value() > 0:
             self.volume.set_value(0)
         else:
             self.volume.set_value(max(1, self.last_audible_volume))
 
+    def set_replay_queue(self, callback: Callable[[], None] | None) -> None:
+        self.replay_queue = callback
+        self.replay_button.set_label("Replay Queue" if callback else "Replay Video")
+        if self.at_end:
+            self._update_play_button()
+
+    def _replay(self) -> None:
+        if self.shutting_down or not self.at_end:
+            return
+        self._set_at_end(False)
+        if self.replay_queue:
+            self.replay_queue()
+        else:
+            self.seek_absolute(0)
+            self.set_paused(False)
+
+    def _sync_eof(self, generation: int, reached: bool) -> bool:
+        if self.shutting_down or not self.should_play or generation != self.load_generation:
+            return GLib.SOURCE_REMOVE
+        if reached and not self.at_end:
+            if self.loop_file:
+                return GLib.SOURCE_REMOVE
+            if self.on_ended:
+                self.on_ended()
+            # Advancing the queue may already have stopped or replaced this file.
+            if generation != self.load_generation:
+                return GLib.SOURCE_REMOVE
+        self._set_at_end(reached)
+        return GLib.SOURCE_REMOVE
+
+    def _set_at_end(self, ended: bool) -> None:
+        if self.at_end == ended:
+            return
+        self.at_end = ended
+        if ended and self.last_duration > 0:
+            self.progress.set_value(self.last_duration)
+            self.elapsed.set_label(self._time_label(self.last_duration, self.time_has_hours))
+        self.replay_button.set_visible(ended)
+        self.fullscreen_transport.set_visible(
+            self.fullscreen_mode and self.controls.get_visible() and not ended
+        )
+        self._update_play_button()
+
+    def _update_play_button(self) -> None:
+        if self.at_end:
+            self.play_button.set_icon_name("view-refresh-symbolic")
+            self.play_button.set_tooltip_text(self.replay_button.get_label())
+        else:
+            self.play_button.set_icon_name(
+                "media-playback-start-symbolic"
+                if self.last_paused
+                else "media-playback-pause-symbolic"
+            )
+            self.play_button.set_tooltip_text("Play" if self.last_paused else "Pause")
+
     def _sync_pause(self, paused: bool) -> bool:
         self.last_paused = paused
         if self.shutting_down:
             return GLib.SOURCE_REMOVE
-        self.play_button.set_icon_name(
-            "media-playback-start-symbolic" if paused else "media-playback-pause-symbolic"
-        )
+        self._update_play_button()
         self._state_changed()
         return GLib.SOURCE_REMOVE
 
@@ -1693,7 +1963,7 @@ class MpvPlayer(Gtk.Box):
         self.last_duration = duration
         if self.shutting_down:
             return GLib.SOURCE_REMOVE
-        self.progress.set_range(0, max(duration, 1))
+        self.progress.set_range(0, duration)
         self.time_has_hours = duration >= 3600
         self.elapsed.set_label(
             self._time_label(self.progress.get_value(), self.time_has_hours)

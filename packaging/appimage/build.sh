@@ -29,6 +29,7 @@ python3 -m pip install \
 # 3. Install desktop file and icons properly
 install -Dm644 "$repository_root/data/com.neg-zero.Tubefin.desktop" "$appdir/usr/share/applications/com.neg-zero.Tubefin.desktop"
 install -Dm644 "$repository_root/data/com.neg-zero.Tubefin.svg" "$appdir/usr/share/icons/hicolor/scalable/apps/com.neg-zero.Tubefin.svg"
+install -Dm644 "$repository_root/data/com.neg-zero.Tubefin-symbolic.svg" "$appdir/usr/share/icons/hicolor/symbolic/apps/com.neg-zero.Tubefin-symbolic.svg"
 
 # AppImage root requirements for desktop icon integration
 cp "$repository_root/data/com.neg-zero.Tubefin.svg" "$appdir/com.neg-zero.Tubefin.svg"

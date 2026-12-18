@@ -27,16 +27,22 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("GdkX11", "4.0")
-gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, GdkX11, GLib, Gtk  # noqa: F401
-from tubefin.application import TubeFinApplication
-from tubefin.models import MediaItem
+from gi.repository import GdkX11, GLib, Gtk  # noqa: F401
+
+from tubefin.application import MAX_EMPTY_RECOMMENDATION_PAGES, TubeFinApplication
+from tubefin.models import MediaItem, YouTubeBrowserSession
 from tubefin.widgets import ThumbnailLoader
 
 Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
 app = TubeFinApplication(f"com.neg-zero.Tubefin.FeedSmoke{os.getpid()}")
 errors = []
-items = [MediaItem(str(i), f"Video {i}", source="youtube") for i in range(5000)]
+items = [
+    MediaItem(
+        str(i), f"Video {i}", source="youtube", duration_seconds=3691,
+        payload={"upload_date": "20250308"} if i % 2 == 0 else {"timestamp": 1704067200},
+    )
+    for i in range(5000)
+]
 toasts = []
 gaps = []
 last = time.monotonic()
@@ -70,12 +76,128 @@ def setup(*_):
     global w
     w = app.window
     w.toast_overlay.add_toast = toasts.append
-    w.youtube_browser_session = True
+    w.youtube_browser_session = YouTubeBrowserSession("tubefin", "fixture", "Test")
+    w.home_signed_out.set_visible(False)
     w.youtube.channel_avatar = lambda _: None
     w._sync_online_subscriptions = lambda: None
     w._sync_online_history = lambda: None
-    w._recommendations_loaded(w.recommendation_generation, items, True)
+    w.youtube.dismiss_recommendation = lambda _: None
+
+    def feed(*pages):
+        source = Mock()
+        source.read_page.side_effect = pages
+        return source
+
+    # Exact page boundary, a fully overlapping page, a partial last page,
+    # then a broken request. Exercise real async dispatch and GTK scrolling.
+    w.youtube.recommendation_feed = Mock(side_effect=[
+        feed((items[:36], False), ([], True)),
+        feed((items[:36], False), (items[36:70], True)),
+        feed(OSError("temporary interruption")),
+        feed((items[70:104], True)),
+        feed(OSError("offline")),
+        feed(OSError("offline")),
+        feed((items[104:138], True)),
+    ])
+    with patch.object(w.channel_grid, "on_preview", None):
+        w.channel_grid.set_items(items[:1])
+        w.channel_grid.append_items(items[1:2])
+        for index in range(2):
+            card = w.channel_grid.flow.get_child_at_index(index).get_child()
+            def labels(widget):
+                if isinstance(widget, Gtk.Label):
+                    yield widget.get_label()
+                for child in widget:
+                    yield from labels(child)
+            assert items[index].publication_label in labels(card)
+        w.channel_grid.set_items([])
+    w._load_home_sections()
+    later(first_page)
+
+
+def scroll_to_end(callback):
+    global saved_shelf, saved_position
+    saved_shelf = w.recommendation_shelf
+    a = w.home_scroller.get_vadjustment()
+    a.set_value(a.get_upper())
+    saved_position = a.get_value()
+    assert saved_position > 0
+    later(callback)
+
+
+def first_page():
+    assert len(w.recommendation_items) == 36
+    assert w.youtube.recommendation_feed.call_count == 1
+    w._dismiss_recommendation(w.recommendation_items[0])
+    w.locally_marked_watched.add(("youtube", "36"))
+    scroll_to_end(renewed_page)
+
+
+def check_append(end):
+    assert w.recommendation_shelf is saved_shelf
+    assert w.home_scroller.get_vadjustment().get_value() == saved_position
+    assert [item.id for item in saved_shelf.items] == [str(i) for i in range(1, end) if i != 36]
+
+
+def renewed_page():
+    check_append(70)
+    assert w.youtube.recommendation_feed.call_count == 2
+    scroll_to_end(recovered_page)
+
+
+def recovered_page():
+    check_append(104)
+    assert w.youtube.recommendation_feed.call_count == 4
+    scroll_to_end(retry_page)
+
+
+def retry_page():
+    check_append(104)
+    assert w.youtube.recommendation_feed.call_count == 6
+    assert w.recommendation_retry.get_mapped()
+    w.recommendation_retry.emit("clicked")
+    assert w.recommendation_spinner.get_spinning()
+    later(retried_page)
+
+
+def retried_page():
+    check_append(138)
+    assert w.youtube.recommendation_feed.call_count == 7
+    assert w.home_footer.get_visible_child_name() == "idle"
+    print("HOME_CHAIN_RENEWAL_DEDUPLICATION_AND_RETRY_PASS", flush=True)
+    w.locally_marked_watched.remove(("youtube", "36"))
+    w.home_scroller.get_vadjustment().set_value(0)
+    assert not w.feed_preferences.allows(items[0])
+    w.feed_preferences.dismissed.clear()
+    w.feed_preferences.skips.clear()
+    w._load_home_sections(ready_page=(items, True))
     later(scrolled)
+
+
+def check_badges(card):
+    badges = {}
+
+    def find_badges(widget):
+        if isinstance(widget, Gtk.Label) and widget.has_css_class("thumbnail-badge"):
+            ok, bounds = widget.compute_bounds(card)
+            assert ok
+            if widget.get_label() == card.item.publication_label:
+                assert widget.get_label()[0].isdigit()
+                estimated = "timestamp" in card.item.payload
+                assert widget.get_tooltip_text() == (
+                    "Estimated publication date" if estimated else "Release date"
+                )
+            badges[widget.get_label()] = bounds
+        child = widget.get_first_child()
+        while child:
+            find_badges(child)
+            child = child.get_next_sibling()
+
+    find_badges(card)
+    published = badges[card.item.publication_label]
+    duration = badges["1:01:31"]
+    assert published.get_x() + published.get_width() < duration.get_x()
+    assert published.get_y() == duration.get_y()
 
 
 def check_window():
@@ -84,6 +206,8 @@ def check_window():
     limit = (math.ceil(3 * w.home_scroller.get_height() / shelf.row_height) + 2) * shelf.columns
     assert len(shelf.cards()) <= limit, (len(shelf.cards()), limit)
     assert [x.item.id for x in shelf.cards()] == [x.id for x in shelf.items[start:end]]
+    for card in shelf.cards()[:2]:
+        check_badges(card)
     a = w.home_scroller.get_vadjustment()
     print(
         "LIVE_WINDOW",
@@ -135,6 +259,61 @@ def cancel_reload():
     assert not w.home_pull_refreshing
     assert w.recommendation_shelf is saved_shelf
     assert w.home_scroller.get_vadjustment().get_value() == saved_position
+    w.set_default_size(3150, 1000)
+    later(wide_feed)
+
+
+def wide_feed():
+    check_window()
+    shelf = w.recommendation_shelf
+    assert shelf.columns >= (8 if w.get_scale_factor() == 1 else 6), shelf.columns
+    assert shelf.window_range[0] > 0
+    assert shelf.flow.get_min_children_per_line() == 1
+    assert w.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 360
+    w.set_default_size(1264, 820)
+    later(tiled_feed)
+
+
+def tiled_feed():
+    global header_height
+    check_window()
+    assert w.get_width() <= 1264, w.get_width()
+    assert not w.split_view.get_collapsed()
+    assert w.global_search.get_mapped() and not w.search_button.get_mapped()
+    header_height = w.header_overlay.get_height()
+    assert 1 < w.recommendation_shelf.columns < 5
+    assert w.recommendation_shelf.window_range[0] > 0
+    w.set_default_size(370, 660)
+    later(narrow_feed)
+
+
+def narrow_feed():
+    check_window()
+    assert w.get_width() <= 370, w.get_width()
+    assert w.split_view.get_collapsed() and not w.split_view.get_show_sidebar()
+    assert w.content_page.get_width() <= w.get_width()
+    assert w.recommendation_shelf.columns == 1
+    assert w.recommendation_shelf.window_range[0] > 0
+    assert w.search_button.get_mapped() and not w.global_search.get_mapped()
+    assert w.header_overlay.get_height() == header_height
+    assert w.menu_button.get_menu_model() == w.compact_menu
+    assert not w.watch_together_button.get_visible()
+    for action, button in (
+        ("jellyfin-sync-room", w.watch_jellyfin_button),
+        ("sync-room", w.watch_youtube_button),
+    ):
+        assert w.lookup_action(action).get_enabled() == button.get_sensitive()
+    w.subscriptions_syncing = True
+    w._update_account_sync_status()
+    assert w.header.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= w.get_width()
+    w.subscriptions_syncing = False
+    w._update_account_sync_status()
+    assert w.sidebar_button.get_mapped()
+    w.sidebar_button.emit("clicked")
+    assert w.split_view.get_show_sidebar()
+    w.navigation.emit("row-activated", w.navigation.get_row_at_index(0))
+    assert not w.split_view.get_show_sidebar()
+    print("SCROLLED_WIDE_TILED_NARROW_PASS", flush=True)
     w.home_scroller.get_vadjustment().set_value(0)
     subprocess.run(
         [
@@ -151,6 +330,12 @@ def cancel_reload():
 
 def resized():
     check_window()
+    assert not w.split_view.get_collapsed()
+    assert w.navigation.get_selected_row().get_name() == "home"
+    assert w._visible_page_name() == "home"
+    assert w.header.get_title_widget() == w.global_search_clamp
+    assert w.menu_button.get_menu_model() != w.compact_menu
+    assert w.watch_together_button.get_visible()
     assert w.recommendation_shelf.columns >= 4
     guard_and_scaling()
 
@@ -193,12 +378,15 @@ def guard_and_scaling():
 
 def check_nearest():
     assert all(w.mpv_player.player[name] == "nearest" for name in ("scale", "cscale", "dscale"))
+    assert w.mpv_player.player["sws-scaler"] == "point"
+    assert w.mpv_player.video.nearest
     assert w.config.load_player_settings()["scaling_mode"] == "nearest"
     w.mpv_player.scaling.set_selected(0)
     later(check_default)
 
 
 def check_default():
+    assert not w.mpv_player.video.nearest
     assert all(
         w.mpv_player.player[name] == value for name, value in w.mpv_player.default_scalers.items()
     )
@@ -207,9 +395,16 @@ def check_default():
     old_generation = w.recommendation_generation
     serial = w.home_reload_serial
     replacement = MediaItem("replacement", "Replacement", source="youtube")
+    repeated = Mock()
+    repeated.read_page.return_value = ([replacement], True)
+    w.youtube.recommendation_feed = Mock(return_value=repeated)
     w._home_reload_ready(serial, Mock(), ([replacement], True))
     w._recommendations_loaded(old_generation, [MediaItem("stale", "Stale")], True)
     assert [item.id for item in w.recommendation_items] == ["replacement"]
+    later(check_home_sections)
+
+
+def show_layout_fixture():
     w.recommendation_shelf.update_window(w.home_scroller)
     w.recommendation_shelf.remove_item("replacement")
     assert not w.recommendation_shelf.cards()
@@ -220,6 +415,69 @@ def check_default():
     w.player_status_box.set_visible(False)
     w._show_player()
     later(layout_ready)
+
+
+def check_home_sections():
+    shelf = w.recommendation_shelf
+    assert w.youtube.recommendation_feed.call_count == MAX_EMPTY_RECOMMENDATION_PAGES
+    assert w.recommendation_retry.get_mapped()
+    assert [item.id for item in shelf.items] == ["replacement"]
+    print("HOME_REPEATED_FEED_BOUNDED_PASS", flush=True)
+    assert not shelf.heading.get_visible()
+    w._append_home_section("Continue Watching · Local history", items[:1], "local_history")
+    history = w.home_section_widgets["local_history"]
+    assert shelf.heading.get_visible() and history.heading.get_visible()
+    shelf.heading.get_first_child().emit("clicked")
+    assert not shelf.revealer.get_reveal_child()
+    history.heading.get_last_child().emit("clicked")
+    assert not history.get_visible()
+    assert w.config.load_hidden_home_sections() == {"local_history"}
+    assert not shelf.heading.get_visible() and shelf.revealer.get_reveal_child()
+    assert toasts[-1].get_button_label() == "Undo"
+    toasts[-1].emit("button-clicked")
+    assert history.get_visible() and shelf.heading.get_visible()
+    assert not shelf.revealer.get_reveal_child()
+    shelf.heading.get_first_child().emit("clicked")
+    w.lookup_action("customize-home").activate(None)
+    for row in w.home_order_rows:
+        row.set_active(False)
+    assert w.home_empty.get_visible() and not w.home_sections.get_visible()
+    assert w.config.load_hidden_home_sections() == set(w.home_section_order)
+    with patch.object(w.youtube, "recommendation_feed") as feed:
+        with patch("tubefin.application.run_async"):
+            w._refresh_home()
+            w._cancel_home_reload()
+        feed.assert_not_called()
+    w.settings_window.close()
+    w.home_empty.get_child().emit("clicked")
+    row = w.home_order_rows[w.home_section_order.index("recommendations")]
+    assert not row.get_active()
+    row.set_active(True)
+    w.settings_window.close()
+    assert not w.home_empty.get_visible() and shelf.get_visible()
+    assert not shelf.heading.get_visible() and shelf.revealer.get_reveal_child()
+    # A late result for a hidden section must not bring its heading back.
+    w._append_home_section("Continue Watching · Local history", items[:2], "local_history")
+    assert not w.home_section_widgets["local_history"].get_visible()
+    assert not shelf.heading.get_visible()
+    with patch.object(w, "_refresh_home") as reload_home:
+        w.open_settings()
+        def find_widget(widget, title):
+            if getattr(widget, "get_title", lambda: None)() == title:
+                return widget
+            for child in widget:
+                if found := find_widget(child, title):
+                    return found
+        field = find_widget(w.settings_window, "Hide title phrases, separated by commas")
+        field.set_text("spoilers, gossip")
+        w.settings_window.close()
+        reload_home.assert_called_once()
+        assert w.feed_preferences.options["keywords"] == "spoilers, gossip"
+    w.youtube_sync_settings["history_enabled"] = True
+    w._online_history_loaded(shelf.items.copy())
+    assert not shelf.items and not w.recommendation_items
+    print("HOME_HIDE_UNDO_RESTORE_AND_SINGLE_SECTION_PASS", flush=True)
+    later(show_layout_fixture)
 
 
 def rectangle(widget, target=None):
@@ -233,30 +491,41 @@ def rectangle(widget, target=None):
 def layout_ready():
     global layout_before
     p = w.mpv_player
-    assert p.controls.get_parent() == w.player_playback_row, "App moved controls into document flow"
+    # Sample the finished viewport-dependent layout even on a busy display.
+    height = w._normal_video_height_limit()
+    if height is None or w.player_video_frame.get_height() != height:
+        later(layout_ready, delay=20)
+        return
+    assert p.controls.get_parent() == w.player_playback_row
     assert p.controls.get_visible()
     bar = rectangle(p.controls)
     row = rectangle(w.player_playback_row)
+    frame = rectangle(w.player_video_frame)
+    video = rectangle(p.playback_overlay)
+    assert bar[1] == frame[1] + frame[3] >= video[1] + video[3], (bar, frame, video)
+    assert row[3] == frame[3] + bar[3], (row, frame, bar)
+    assert rectangle(w.player_details)[1] == bar[1] + bar[3]
     assert bar[0] == row[0] and bar[2] == row[2], (bar, row)
     assert row[2] > rectangle(p.video)[2], "Fixture must exercise pillarboxing"
     assert w.player_playback_row.has_css_class("player-stage")
     image_path = f"/tmp/tubefin-fullwidth-{w.get_scale_factor()}.png"
     subprocess.run(["import", "-window", str(w.get_surface().get_xid()), image_path], check=True)
     x, y, width, height = rectangle(w.player_playback_row, w)
+    scale = w.get_scale_factor()
+    sample = f"%[pixel:p{{{(x + 16) * scale},{(y + height // 2) * scale}}}]"
     pixel = subprocess.check_output(
-        ["magick", image_path, "-format",
-         f"%[pixel:p{{{(x + 16) * w.get_scale_factor()},{(y + height // 2) * w.get_scale_factor()}}}]",
-         "info:"], text=True,
+        ["magick", image_path, "-format", sample, "info:"], text=True,
     ).strip()
     assert pixel in ("srgb(0,0,0)", "srgba(0,0,0,1)", "gray(0)"), pixel
-    layout_before = (rectangle(p.video), rectangle(w.player_details))
+    layout_before = (rectangle(p.video), rectangle(w.player_details), bar)
     p.controls.set_visible(False)
     later(layout_hidden)
 
 
 def layout_hidden():
     p = w.mpv_player
-    assert (rectangle(p.video), rectangle(w.player_details)) == layout_before
+    assert rectangle(p.video) == layout_before[0]
+    assert rectangle(w.player_details)[1] == layout_before[2][1]
     p.reveal_controls()
     p.hide_controls()
     assert p.controls.get_visible(), "Windowed controls must always remain visible"
@@ -266,7 +535,7 @@ def layout_hidden():
 def layout_shown():
     global visibility_changes
     p = w.mpv_player
-    assert (rectangle(p.video), rectangle(w.player_details)) == layout_before
+    assert (rectangle(p.video), rectangle(w.player_details), rectangle(p.controls)) == layout_before
     visibility_changes = []
     p.controls.connect(
         "notify::visible", lambda *_: visibility_changes.append(p.controls.get_visible())
@@ -288,7 +557,7 @@ def layout_shown():
 
 def boundary_stable():
     assert not visibility_changes, visibility_changes
-    assert (rectangle(w.mpv_player.video), rectangle(w.player_details)) == layout_before
+    assert (rectangle(w.mpv_player.video), rectangle(w.player_details)) == layout_before[:2]
     w.player_comments_panel.set_visible(True)
     for i in range(20):
         label = Gtk.Label(
@@ -304,7 +573,9 @@ def boundary_stable():
 
 def begin_sidebar_drag():
     global drag_origin, drag_width, drag_steps, last_drag_width
-    handle = w.player_comments_panel.get_first_child()
+    handle = w.player_comments_panel.get_last_child()
+    assert handle.has_css_class("player-sidebar-resize-handle")
+    assert handle.get_first_child().get_mapped()
     x, y, width, height = rectangle(handle, w)
     drag_origin = (x + width // 2, y + min(100, height // 2))
     drag_width = w.player_sidebar_width
@@ -331,8 +602,8 @@ def move_sidebar():
     drag_delta = next(drag_steps, None)
     if drag_delta is None:
         subprocess.run(["xdotool", "mouseup", "1"], check=True)
-        print("TRUE_OVERLAY_STABLE_VIDEO_BOUNDARY_AND_SIDEBAR_DRAG_PASS", flush=True)
-        begin_sticky_check()
+        print("WINDOWED_CONTROLS_BELOW_VIDEO_AND_SIDEBAR_DRAG_PASS", flush=True)
+        later(begin_sticky_check)
         return
     subprocess.run(
         [
@@ -357,6 +628,8 @@ def sidebar_sample():
     )
     assert w.mpv_player.controls.get_parent() == w.player_playback_row
     assert w.mpv_player.controls.get_visible()
+    frame = rectangle(w.player_video_frame)
+    assert rectangle(w.mpv_player.controls)[1] == frame[1] + frame[3]
     move_sidebar()
 
 
@@ -368,7 +641,9 @@ def begin_sticky_check():
         adjustment.get_upper(),
         adjustment.get_page_size(),
     )
-    adjustment.set_value(w.player_playback_row.get_height() + 10)
+    adjustment.set_value(w.player_video_frame.get_height() - 1)
+    assert w.mpv_player.controls.get_parent() == w.player_playback_row
+    adjustment.set_value(w.player_video_frame.get_height())
     later(sticky_overlays)
 
 
@@ -377,6 +652,8 @@ def sticky_overlays():
     adjustment = w.player_scroller.get_vadjustment()
     assert p.controls.get_parent() == w.player_controls_host
     assert p.controls.get_visible()
+    assert rectangle(p.controls)[1] == 0
+    assert rectangle(w.player_details)[1] == rectangle(p.controls)[3]
     assert (
         p.video.get_height(),
         adjustment.get_upper(),
@@ -399,7 +676,27 @@ def sticky_returns():
     w._player_scroll_changed(w.player_scroller.get_vadjustment())
     assert w.mpv_player.controls.get_parent() == w.player_playback_row
     print("FULL_WIDTH_BLACK_SURROUND_AND_FULLSCREEN_PARENT_PASS", flush=True)
-    print("WINDOWED_STICKY_CONTROLS_WITHOUT_LAYOUT_RESERVATION_PASS", flush=True)
+    print("WINDOWED_STICKY_CONTROLS_WITHOUT_SCROLL_JUMP_PASS", flush=True)
+    surface = w.get_surface()
+    scale = w.get_scale_factor()
+    subprocess.run(
+        [
+            "xdotool", "windowsize", str(surface.get_xid()),
+            str(surface.get_width() * scale), str(480 * scale),
+        ],
+        check=True,
+    )
+    later(lambda: shorter_player(row[2]))
+
+
+def shorter_player(previous_width):
+    frame = rectangle(w.player_video_frame)
+    bar = rectangle(w.mpv_player.controls)
+    assert frame[2] == previous_width, (frame, previous_width)
+    assert frame[3] == w._normal_video_height_limit() < layout_before[2][1]
+    assert frame[1] + frame[3] == bar[1]
+    assert bar[1] + bar[3] <= w.player_scroller.get_height()
+    print("HEIGHT_ONLY_RESIZE_CONTROLS_VISIBLE_PASS", flush=True)
     app.quit()
 
 
@@ -418,6 +715,5 @@ finally:
     if app.window:
         app.window.mpv_player.shutdown()
         app.window.destroy()
-    Gdk.Display.get_default().close()
     server.terminate()
     server.wait(timeout=5)

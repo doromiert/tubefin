@@ -13,7 +13,7 @@ It currently supports:
 - Search within Jellyfin
 - Thumbnail caching and native libmpv video/audio playback
 - Video details, channels, authenticated comments, chapter seeking, captions, dubbed audio, and quality selection
-- A mixed YouTube/Jellyfin queue with reordering, looping, prebuffering, and auto-advance
+- A mixed YouTube/Jellyfin queue with reordering, looping, prebuffering, auto-advance, and replay
 - Multi-audio YouTube and metadata-preserving Jellyfin downloads, an offline library, and local playlists
 - Dedicated embedded YouTube sign-in with KeePassXC autofill; optional Google API access
 - Adaptive video/audio streams at every available resolution, with a screen-matched default
@@ -117,13 +117,47 @@ marked fully watched only at their end.
 
 ### Home recommendations and reload
 
-Signed-in Home follows one continuous YouTube continuation chain. The visible
-screen and one screen above and below retain live cards; older item metadata is
-kept so scrolling back restores the same recommendations. Extra pages prefetch
-as you approach the loaded end. Reaching the top during an upward gesture does
-not refresh Home: stop, then scroll upward again. Ctrl+R and the Home refresh
-button reload immediately with a Cancel toast. The current feed and position
-remain until the replacement is ready; cancellation discards late results.
+Use the eye button beside a section heading to hide the whole section. You can
+undo the change immediately or choose **Customize Home…** from the main menu to
+show, hide, or reorder sections. TubeFin remembers these choices. When only one
+section has content to show, it expands and its heading disappears.
+
+Video tiles on Home, channels, and search pages show the publication date in the lower left of the thumbnail
+when available. Hover over the date to see whether it is an estimate.
+
+Open **Settings → YouTube recommendations** to tune the signed-in Recommended
+section. By default it hides every video in local or synced YouTube history,
+including partial plays. Choose **Finished in TubeFin** for the 90% threshold,
+end of playback or manually marked videos, or **Off** to allow repeats.
+Continue Watching and search remain available. History sync can only supply
+the entries YouTube returns. TubeFin remembers observed IDs beyond the 500
+entries kept for resume.
+
+TubeFin ranks batches of 72 videos by default. Change the batch size to 36 or
+108 to trade loading time for more candidates. You can independently mix
+channels, lower videos scrolled past on two separate feeds, and learn from
+finished and dismissed videos. Discovery uses shared title words to bring up
+unfamiliar channels. Turn off learning, mixing and repeat reduction to keep
+YouTube’s order. Enter comma-separated phrases to hide matching titles.
+
+Use the card menu to hide a channel locally or choose **Not interested**.
+Dismissals persist even if YouTube rejects feedback. Sending that feedback
+to YouTube is optional and enabled by default. Settings lets you restore
+channels, clear local dismissals or reset learned preferences. These settings
+and signals are shared across YouTube accounts in this TubeFin profile.
+Clearing app data removes them. Resetting local preferences cannot undo
+feedback already sent to YouTube.
+
+Signed-in Home loads more videos as you approach the last rows. When a YouTube
+feed ends, TubeFin requests fresh recommendations and skips videos already
+shown or dismissed. If YouTube keeps sending repeats or requests keep failing,
+scroll down again at the bottom or select **Try Again** to continue in place.
+TubeFin keeps live cards for the current screen and one screen above and below,
+and retains earlier recommendations so you can scroll back.
+
+To refresh Home, stop at the top and scroll upward again, press Ctrl+R, or
+use the refresh button. The current feed and position stay in place until the
+replacement is ready. Choose **Cancel** to keep browsing the current feed.
 
 ### Resolution and HDR
 
@@ -135,21 +169,44 @@ not hide working 4K/HDR choices for public videos. Every available resolution
 remains selectable manually, including 4K and 8K. Separate video and original-audio
 streams are played together; HDR variants are labelled in the quality menu.
 
-The windowed progress bar spans the full playback content width, including black
-pillarbox space around the video, without reserving layout space. After scrolling
-past the video it floats over the page. Fullscreen controls hide immediately on
-pointer leave and use the idle timeout while hovered.
+In a window, the playback controls sit below the picture and span the full
+player width. Scroll past the video and the controls stay at the top of the
+page. In fullscreen, they overlay the video and hide when the pointer leaves
+or stops moving.
+
+Right-click the video to loop it, save it to a playlist, copy its link, or
+minimize the player. YouTube videos also offer **Copy Link at Current Time**.
+Minimizing keeps playback running in the bottom bar.
+
+Drag the grip beside a queue item to reorder it. Drag the divider along the
+edge of the queue, comments, or live chat to resize the panel.
+
+At the end of playback, choose **Replay Video** to start over or **Replay Queue**
+to play the queue again from its first item. The play button, Space in the player,
+and the mini-player offer the same action. Repeat modes still restart automatically.
+
+Home adjusts its column count when you tile or resize the window. In narrow
+windows, the sidebar button opens navigation. At the smallest widths, use
+the magnifying glass or **Ctrl+F** to
+search in the same header row. **Esc** returns to the toolbar, and **Watch
+Together** is available in the main menu.
 
 Playback settings offer Default and Nearest Neighbor video scaling. Default
-restores mpv's original filters; Nearest Neighbor uses nearest-pixel sampling for
-upscaling, downscaling and chroma. The selection persists between launches.
+restores mpv's original filters. Nearest Neighbor preserves hard pixel edges
+even with fractional desktop scaling. For example, a fullscreen 1920×1080
+video on a 3840×2160 display maps each source pixel to a 2×2 block at 150%
+desktop scaling. The selection persists between launches.
 
-The Nix package includes an application-local GTK 4.22 backport that keeps windows,
+The Nix package includes an application-local GTK patch that keeps windows,
 menus and controls sRGB/8-bit while explicitly PQ/HLG-tagged video uses an independent
 PQ float16 surface. HLG is converted to PQ by mpv. HDR requires a compatible Wayland
 compositor and an HDR-enabled display. Unsupported output paths use GTK's SDR
 fallback. A 10-bit SDR video does not enable HDR. Other distribution builds require
 the same GTK backport for this media-only HDR path.
+
+If GTK cannot create an OpenGL context, TubeFin automatically uses libmpv's
+software renderer. This path displays SDR video and limits the rendered frame
+to roughly two megapixels to bound CPU and memory use on large displays.
 
 ## Offline media and playlists
 
@@ -173,9 +230,11 @@ each room only exposes media its backend can synchronize.
 
 ## Keyboard shortcuts
 
+- <kbd>Alt</kbd>+<kbd>←</kbd> or <kbd>Alt</kbd>+<kbd>→</kbd> — go back or forward, just like the mouse side buttons
 - <kbd>Ctrl</kbd>+<kbd>F</kbd> or <kbd>Ctrl</kbd>+<kbd>L</kbd> — focus search
 - <kbd>F</kbd> — toggle fullscreen
 - <kbd>Space</kbd> — play or pause
+- <kbd>Shift</kbd>+<kbd>F10</kbd> or <kbd>Menu</kbd> — open the video menu
 - <kbd>H</kbd>/<kbd>L</kbd> or arrow keys — seek backward or forward
 - <kbd>Ctrl</kbd> plus seek keys — previous or next video
 - <kbd>Esc</kbd> — leave the full player while playback continues
@@ -188,7 +247,7 @@ Media and library requests use the Python standard library and websocket-client 
 worker threads; GTK updates return to the main loop. Video is rendered by libmpv
 into a GTK GLArea using the approach developed by Cine. The GTK HDR backport derives
 from Galeria's media-only HDR work; its source-license attribution is retained in
-`gtk-media-hdr.patch`.
+`gtk-media-hdr.patch` and `gtk-media-hdr-4.24.patch`.
 
 ## Known limitations
 

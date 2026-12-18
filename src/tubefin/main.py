@@ -4,7 +4,7 @@ from tubefin.application import TubeFinApplication
 
 
 def main() -> int:
-    app = TubeFinApplication()
+    app = TubeFinApplication(defer_setup=True)
     return app.run(sys.argv)
 
 

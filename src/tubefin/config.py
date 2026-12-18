@@ -69,16 +69,28 @@ class ConfigStore:
         return order
 
     def save_home_section_order(self, order: list[str]) -> None:
+        normalized = [key for key in order if key in HOME_SECTION_ORDER]
+        normalized.extend(key for key in HOME_SECTION_ORDER if key not in normalized)
+        self._save_home_list("section_order", normalized)
+
+    def load_hidden_home_sections(self) -> set[str]:
+        home = self._load().get("home")
+        saved = home.get("hidden_sections") if isinstance(home, dict) else None
+        if not isinstance(saved, list):
+            return set()
+        return {key for key in HOME_SECTION_ORDER if key in saved}
+
+    def save_hidden_home_sections(self, hidden: set[str]) -> None:
+        selected = [key for key in HOME_SECTION_ORDER if key in hidden]
+        self._save_home_list("hidden_sections", selected)
+
+    def _save_home_list(self, name: str, values: list[str]) -> None:
         payload = self._load()
         home = payload.setdefault("home", {})
         if not isinstance(home, dict):
             home = {}
             payload["home"] = home
-        normalized = [
-            key for key in order if key in HOME_SECTION_ORDER
-        ]
-        normalized.extend(key for key in HOME_SECTION_ORDER if key not in normalized)
-        home["section_order"] = normalized
+        home[name] = values
         self._save(payload)
 
     def load_player_settings(self) -> dict[str, object]:

@@ -1,11 +1,40 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>TubeFin</title>
   <defs>
-    <linearGradient id="g" x1="18" y1="16" x2="110" y2="112" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#ff5573"/>
-      <stop offset="1" stop-color="#7557ff"/>
+    <linearGradient id="tail">
+      <stop stop-color="#ed333b"/>
+      <stop offset="1" stop-color="#a51d2d"/>
+    </linearGradient>
+    <linearGradient id="body" x2="0" y2="1">
+      <stop stop-color="#ff735b"/>
+      <stop offset=".8" stop-color="#ed333b"/>
+    </linearGradient>
+    <linearGradient id="belly" x2="0" y2="1">
+      <stop stop-color="#ffcb82"/>
+      <stop offset="1" stop-color="#ffa348"/>
+    </linearGradient>
+    <linearGradient id="profile">
+      <stop stop-color="#c01c28"/>
+      <stop offset=".4" stop-color="#df4925"/>
+      <stop offset=".85" stop-color="#e66100"/>
+      <stop offset="1" stop-color="#c01c28"/>
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#g)"/>
-  <path d="M49 38c0-4.6 5-7.5 9-5.1l38 23c4 2.4 4 8.2 0 10.6l-38 23c-4 2.4-9-.5-9-5.1z" fill="#fff"/>
-  <path d="M29 36v56" stroke="#fff" stroke-width="9" stroke-linecap="round" opacity=".9"/>
+
+  <!-- Fins and tail -->
+  <path fill="#a51d2d" d="M32 18v4c0 6 12 12 12 22h42v-4ZM32 106v4a6 6 0 0 0 6 6c22 0 38-10 48-28v-4Z"/>
+  <path fill="#ed333b" d="M32 18a6 6 0 0 1 6-6c22 0 38 10 48 28H44c0-10-12-16-12-22Z"/>
+  <path fill="#d52335" d="M32 106a6 6 0 0 0 6 6c22 0 38-10 48-28H44c0 10-12 16-12 22Z"/>
+  <path fill="#a51d2d" d="M8 36v4q0 12 8 26l4-6ZM8 88v4a6 6 0 0 0 9 5.2L58 74v-8Z"/>
+  <path fill="url(#tail)" d="M8 36a6 6 0 0 1 9-5.2L58 54v16L17 93.2A6 6 0 0 1 8 88q0-12 8-26-8-14-8-26Z"/>
+
+  <!-- Body and its lower edge -->
+  <path fill="url(#profile)" d="M30 62v4a36 36 0 0 0 36 36c20 0 40-14 52-30a10 10 0 0 0 2-6v-4Z"/>
+  <path fill="url(#body)" d="M30 62a36 36 0 0 1 36-36c20 0 40 14 52 30a10 10 0 0 1 0 12C106 84 86 98 66 98a36 36 0 0 1-36-36Z"/>
+  <path fill="url(#belly)" d="M120 62a10 10 0 0 1-2 6C106 84 86 98 66 98a36 36 0 0 1-33.94-24C56 84 92 84 120 62Z"/>
+  <circle cx="98" cy="56" r="6" fill="#241f31"/>
+
+  <!-- Play fin -->
+  <path fill="#a51d2d" opacity=".5" d="M46 49a5 5 0 0 1 7.5-4.33l28 16a5 5 0 0 1 0 8.66l-28 16A5 5 0 0 1 46 81Z"/>
+  <path fill="#fff" d="M46 46a5 5 0 0 1 7.5-4.33l28 16a5 5 0 0 1 0 8.66l-28 16A5 5 0 0 1 46 78Z"/>
 </svg>

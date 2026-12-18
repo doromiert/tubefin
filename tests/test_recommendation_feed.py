@@ -18,7 +18,7 @@ class RecommendationFeedTests(unittest.TestCase):
             def entries():
                 for i in range(100):
                     consumed.append(i)
-                    yield {"id": str(i), "title": "Video"}
+                    yield {"id": str(i), "title": "Video", "timestamp": 1704067200}
 
             client = MagicMock()
             client.__enter__.return_value = client
@@ -32,12 +32,15 @@ class RecommendationFeedTests(unittest.TestCase):
             ]
             with (
                 patch.object(service, "_export_browser_cookies", return_value=str(cookie)),
-                patch("yt_dlp.YoutubeDL", return_value=client),
+                patch("yt_dlp.YoutubeDL", return_value=client) as downloader,
             ):
                 feed = RecommendationFeed(service)
                 first, done = feed.read_page(36)
                 self.assertFalse(done)
                 self.assertEqual(len(consumed), 36)
+                options = downloader.call_args.args[0]
+                self.assertTrue(options["extractor_args"]["youtubetab"]["approximate_date"])
+                self.assertTrue(first[0].publication_label.startswith("1 "))
                 second, done = feed.read_page(36)
                 self.assertFalse(done)
                 self.assertEqual(second[0].id, "36")

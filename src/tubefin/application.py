@@ -10,7 +10,8 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import gi
 
@@ -51,9 +52,9 @@ from tubefin.models import (  # noqa: E402
     YouTubeBrowserSession,
 )
 from tubefin.mpris import MprisService  # noqa: E402
-from tubefin.mpv_player import MpvPlayer  # noqa: E402
 from tubefin.oauth import COMMENT_SCOPE, MANAGE_SCOPE, OAuthClient  # noqa: E402
 from tubefin.played_cache import PlayedVideoCache  # noqa: E402
+from tubefin.recommendations import Recommendations, channel  # noqa: E402
 from tubefin.services import (  # noqa: E402
     ContentUnavailableError,
     JellyfinService,
@@ -67,6 +68,7 @@ from tubefin.sync import RoomState, SyncTubeClient  # noqa: E402
 from tubefin.widgets import (  # noqa: E402
     MediaCard,
     MediaGrid,
+    PlayerCollapse,
     RecommendationShelf,
     SectionShelf,
     ThumbnailLoader,
@@ -74,8 +76,12 @@ from tubefin.widgets import (  # noqa: E402
     labeled_button,
 )
 
+if TYPE_CHECKING:
+    from tubefin.mpv_player import MpvPlayer
+
 APP_ID = "com.neg-zero.Tubefin"
 PLAYER_SIDEBAR_MIN_WIDTH = 280
+MAX_EMPTY_RECOMMENDATION_PAGES = 4
 SPONSORBLOCK_CATEGORY_DETAILS = {
     "sponsor": ("Sponsors", "Paid promotions and advertisements"),
     "selfpromo": ("Self-promotion", "Merchandise, donations, and unpaid promotion"),
@@ -100,6 +106,30 @@ HOME_SECTION_TITLES = {
 }
 
 
+@dataclass(frozen=True)
+class BrowseLocation:
+    category: str
+    query: str = ""
+    parent_id: str = ""
+    search_filter: str = "videos"
+
+
+@dataclass(frozen=True)
+class NavigationState:
+    page: str
+    active_navigation: str
+    title: str
+    subtitle: str
+    search_placeholder: str
+    search_text: str
+    browse: BrowseLocation | None = None
+    detail: MediaItem | None = None
+    channel_url: str = ""
+    channel_tab: str = ""
+    playlist_id: str = ""
+    playlist_url: str = ""
+
+
 @dataclass
 class PlaybackLoadTrace:
     request_id: int
@@ -109,32 +139,6 @@ class PlaybackLoadTrace:
     marks: dict[str, float] = field(default_factory=dict)
     notes: dict[str, str] = field(default_factory=dict)
     error: str = ""
-
-
-class VideoAspectFrame(Gtk.AspectFrame):
-    """Aspect frame with a non-zero height inside a vertical scroll viewport."""
-
-    def __init__(self, height_limit: Callable[[], int | None] | None = None) -> None:
-        super().__init__(ratio=16 / 9, obey_child=False)
-        self._height_limit = height_limit
-        self._requested_video_height = 360
-        self.set_size_request(-1, self._requested_video_height)
-
-    def do_size_allocate(self, width: int, height: int, baseline: int) -> None:
-        Gtk.AspectFrame.do_size_allocate(self, width, height, baseline)
-        requested = max(1, round(width * 9 / 16))
-        if self._height_limit:
-            limit = self._height_limit()
-            if limit is not None and limit > 0:
-                requested = min(requested, limit)
-        if requested != self._requested_video_height:
-            self._requested_video_height = requested
-            GLib.idle_add(self._apply_video_height, requested)
-
-    def _apply_video_height(self, requested: int) -> bool:
-        if requested == self._requested_video_height:
-            self.set_size_request(-1, requested)
-        return GLib.SOURCE_REMOVE
 
 
 def run_async(
@@ -284,11 +288,26 @@ class TubeFinWindow(Adw.ApplicationWindow):
     def __init__(self, application: Adw.Application) -> None:
         super().__init__(application=application, title="TubeFin")
         self.set_default_size(1180, 760)
-        self.set_size_request(100, 180)
+        self.set_size_request(360, 300)
 
+    def show_loading(self) -> None:
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        status = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=12,
+            halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
+        )
+        status.append(Gtk.Spinner(spinning=True, width_request=32, height_request=32))
+        status.append(Gtk.Label(label="Loading your library…"))
+        toolbar.set_content(status)
+        self.set_content(toolbar)
+
+    def setup(self) -> None:
         self.config = ConfigStore()
         self.home_section_order = self.config.load_home_section_order()
+        self.hidden_home_sections = self.config.load_hidden_home_sections()
         self.home_section_widgets: dict[str, SectionShelf] = {}
+        self.pending_home_sections: set[str] = set()
         self.home_pull_distance = 0.0
         self.home_pull_refreshing = False
         self.home_last_scroll = 0.0
@@ -343,9 +362,18 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.playlists = PlaylistStore()
         self.history = HistoryStore()
         self.channel_feeds = ChannelFeedCache()
+        self.feed_preferences = Recommendations()
+        self.feed_save_timer = 0
+        recent = self.history.list(500)
+        imported = False
+        for entry in recent:
+            imported |= self.feed_preferences.watch(
+                self._history_item(entry.item),
+                bool(entry.duration and entry.position >= entry.duration * 0.9),
+            )
         self.locally_marked_watched = {
             (entry.item.source, entry.item.id)
-            for entry in self.history.list(500)
+            for entry in recent
             if entry.duration and entry.position >= entry.duration * 0.9
         }
         self.subscriptions = SubscriptionStore()
@@ -396,8 +424,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.last_playback_position = 0.0
         self.last_playback_duration = 0.0
         self.last_playback_paused = True
-        self.playback_started_at = 0.0
-        self.queue_advance_item_id = ""
         self.last_reported_pause: bool | None = None
         self.resume_position_offer = 0.0
         self.resume_item_id = ""
@@ -415,14 +441,15 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.connection_window: ConnectionWindow | None = None
         self.settings_window: Adw.Window | None = None
         self.seerr_login_window: Adw.Window | None = None
-        self.jellyfin_history: list[tuple[str, str]] = []
-        self.jellyfin_parent_id = ""
+        self.browse_location: BrowseLocation | None = None
         self.jellyfin_loaded = False
         self.detail_item: MediaItem | None = None
         self.detail_series_play_item: MediaItem | None = None
         self.detail_series_episodes: list[MediaItem] = []
         self.detail_series_generation = 0
         self.active_playlist_id = ""
+        self.remote_playlist_url = ""
+        self.playlist_request_id = 0
         self.youtube_playlist_items: list[MediaItem] = []
         self.remote_playlist_active = False
         self.pre_fullscreen_sidebar_widths = (180.0, 280.0, 0.25)
@@ -446,9 +473,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.playback_race_direct_failed = False
         self.expected_page = "home"
         self.player_expanded = False
-        self.player_navigation_guard_until = 0.0
         self.active_navigation = "home"
-        self.syncing_navigation = False
         self.queue: list[MediaItem] = []
         self.queue_index = -1
         self.loop_mode = "off"  # "off" | "queue" | "video"
@@ -470,7 +495,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.syncing_subscription_controls = False
         self.search_filter = "videos"
         self.search_request_id = 0
-        self.search_query = ""
         self.syncing_search_filter = False
         self.browse_search_results = False
         self.browse_cache: dict[str, tuple[float, list[MediaItem]]] = {}
@@ -489,25 +513,45 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.subs_rail_tiles: dict[str, Gtk.Widget] = {}
         self.recommendation_shelf: SectionShelf | None = None
         self.recommendation_items: list[MediaItem] = []
-        self.recommendation_next = 1
+        self.recommendation_seen_ids: set[str] = set()
         self.recommendation_loading = False
-        self.recommendation_exhausted = False
+        self.recommendation_misses = 0
+        self.recommendation_issue = ""
         self.recommendation_generation = 0
         self.subscriptions_syncing = False
         self.history_syncing = False
         self.clearing_all_data = False
         self.seek_feedback_source = 0
-        self.navigation_history: list[dict[str, Any]] = []
+        self.navigation_history: list[NavigationState] = []
+        self.navigation_forward: list[NavigationState] = []
 
         self.toast_overlay = Adw.ToastOverlay()
+        if imported:
+            self._save_feed()
         self.set_content(self.toast_overlay)
 
-        self.split_view = Adw.NavigationSplitView()
+        # Keep the player parented when the sidebar collapses. Reparenting
+        # a live GLArea destroys libmpv's video output.
+        self.split_view = Adw.OverlaySplitView()
         self.toast_overlay.set_child(self.split_view)
         self.sidebar_page = self._build_sidebar()
         self.split_view.set_sidebar(self.sidebar_page)
         self.content_page = self._build_content()
         self.split_view.set_content(self.content_page)
+        self.split_view.connect("notify::collapsed", self._navigation_layout_changed)
+        self.connect("notify::current-breakpoint", self._header_mode_changed)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 760sp"))
+        narrow.add_setter(self.split_view, "collapsed", True)
+        self.add_breakpoint(narrow)
+        compact = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 480sp"))
+        compact.add_setter(self.split_view, "collapsed", True)
+        compact.add_setter(self.header, "show-title", False)
+        compact.add_setter(self.watch_together_button, "visible", False)
+        compact.add_setter(self.menu_button, "menu-model", self.compact_menu)
+        compact.add_setter(self.mpv_player.controls, "spacing", 4)
+        compact.add_setter(self.mpv_player.duration, "visible", False)
+        compact.add_setter(self.mini_player, "spacing", 6)
+        self.add_breakpoint(compact)
 
         self.disconnect_action = Gio.SimpleAction.new("disconnect", None)
         self.disconnect_action.connect("activate", lambda *_: self.disconnect_jellyfin())
@@ -515,15 +559,24 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.add_action(self.disconnect_action)
         sync_action = Gio.SimpleAction.new("sync-room", None)
         sync_action.connect("activate", lambda *_: self.open_sync_room())
+        self.watch_youtube_button.bind_property(
+            "sensitive", sync_action, "enabled", GObject.BindingFlags.SYNC_CREATE
+        )
         self.add_action(sync_action)
         jellyfin_sync_action = Gio.SimpleAction.new("jellyfin-sync-room", None)
         jellyfin_sync_action.connect(
             "activate", lambda *_: self.open_jellyfin_sync_room()
         )
+        self.watch_jellyfin_button.bind_property(
+            "sensitive", jellyfin_sync_action, "enabled", GObject.BindingFlags.SYNC_CREATE
+        )
         self.add_action(jellyfin_sync_action)
         settings_action = Gio.SimpleAction.new("settings", None)
         settings_action.connect("activate", lambda *_: self.open_settings())
         self.add_action(settings_action)
+        customize = Gio.SimpleAction.new("customize-home", None)
+        customize.connect("activate", self._customize_home)
+        self.add_action(customize)
         resume_action = Gio.SimpleAction.new("resume-playback", None)
         resume_action.connect("activate", lambda *_: self._resume_playback())
         self.add_action(resume_action)
@@ -548,11 +601,20 @@ class TubeFinWindow(Adw.ApplicationWindow):
         controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         controller.connect("key-pressed", self._key_pressed)
         self.add_controller(controller)
+        for button in (8, 9):
+            click = Gtk.GestureClick(button=button)
+            click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            click.connect("pressed", self._navigation_button_pressed)
+            self.add_controller(click)
+        secondary = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        secondary.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        secondary.connect("pressed", self._video_secondary_pressed)
+        self.add_controller(secondary)
         self.connect("notify::is-active", self._window_active_changed)
         self.connect("close-request", self._close_player)
         self.mpris = MprisService(self)
 
-    def _build_sidebar(self) -> Adw.NavigationPage:
+    def _build_sidebar(self) -> Adw.ToolbarView:
         toolbar = Adw.ToolbarView()
         toolbar.set_size_request(190, -1)
         header = Adw.HeaderBar()
@@ -567,12 +629,17 @@ class TubeFinWindow(Adw.ApplicationWindow):
         sidebar.set_margin_bottom(12)
         sidebar.set_margin_start(12)
         sidebar.set_margin_end(12)
-        toolbar.set_content(sidebar)
+        scroller = Gtk.ScrolledWindow(child=sidebar)
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        toolbar.set_content(scroller)
 
         self.navigation = Gtk.ListBox()
         self.navigation.add_css_class("navigation-sidebar")
         self.navigation.set_selection_mode(Gtk.SelectionMode.SINGLE)
-        self.navigation.connect("row-selected", self._navigation_changed)
+        # Restoring focus after a resize can select another row. Only an
+        # explicit activation should navigate or close the overlay.
+        self.navigation.connect("row-activated", self._navigation_activated)
+        self.navigation.connect("row-selected", self._navigation_selection_changed)
         sidebar.append(self.navigation)
 
         for key, title, icon in [
@@ -581,12 +648,12 @@ class TubeFinWindow(Adw.ApplicationWindow):
             ("subscriptions", "Subscriptions", "person-symbolic"),
             ("library", "Library", "library-symbolic"),
         ]:
-            row = Adw.ActionRow(title=title)
+            row = Adw.ActionRow(title=title, activatable=True)
             row.set_name(key)
             row.add_prefix(Gtk.Image.new_from_icon_name(icon))
             self.navigation.append(row)
 
-        self.requests_navigation_row = Adw.ActionRow(title="Requests")
+        self.requests_navigation_row = Adw.ActionRow(title="Requests", activatable=True)
         self.requests_navigation_row.set_name("requests")
         self.requests_navigation_row.add_prefix(
             Gtk.Image.new_from_icon_name("edit-find-symbolic")
@@ -621,10 +688,15 @@ class TubeFinWindow(Adw.ApplicationWindow):
         # Kept as state for the connection callbacks; account controls live in Settings.
         self.account_row = Adw.ActionRow(title="Jellyfin", subtitle="Not connected")
 
-        return Adw.NavigationPage(title="TubeFin", child=toolbar)
+        return toolbar
 
-    def _build_content(self) -> Adw.NavigationPage:
+    def _close_navigation(self) -> None:
+        if self.split_view.get_collapsed():
+            self.split_view.set_show_sidebar(False)
+
+    def _build_content(self) -> Adw.ToolbarView:
         toolbar = Adw.ToolbarView()
+        toolbar.add_css_class("content-toolbar")
         self.header = Adw.HeaderBar()
         self.header.add_css_class("content-header-overlay")
         self.window_title = Adw.WindowTitle(title="TubeFin", subtitle="")
@@ -639,17 +711,33 @@ class TubeFinWindow(Adw.ApplicationWindow):
         header_background = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         self.header_background = header_background
         header_background.add_css_class("content-header-background")
-        header_background.append(Gtk.Box(hexpand=True))
-        self.header_sidebar_background = Gtk.Box(width_request=340)
+        header_overlay.set_child(header_background)
+        self.header_sidebar_background = Gtk.Box(
+            width_request=340, halign=Gtk.Align.END, can_target=False
+        )
         self.header_sidebar_background.add_css_class(
             "player-sidebar-header-background"
         )
         self.header_sidebar_background.set_visible(False)
-        header_background.append(self.header_sidebar_background)
-        header_overlay.set_child(header_background)
+        header_overlay.add_overlay(self.header_sidebar_background)
         header_overlay.add_overlay(self.header)
         header_overlay.set_measure_overlay(self.header, True)
+        self.search_header = Adw.HeaderBar(visible=False)
+        self.search_header.add_css_class("content-header-overlay")
+        self.search_back = Gtk.Button(
+            icon_name="go-previous-symbolic", tooltip_text="Close search", valign=Gtk.Align.CENTER
+        )
+        self.search_back.connect("clicked", self._close_search)
+        self.search_header.pack_start(self.search_back)
+        header_overlay.add_overlay(self.search_header)
+        header_overlay.set_measure_overlay(self.search_header, True)
         toolbar.add_top_bar(header_overlay)
+        self.sidebar_button = Gtk.Button(
+            icon_name="sidebar-show-symbolic", tooltip_text="Show sidebar",
+            valign=Gtk.Align.CENTER, visible=False,
+        )
+        self.sidebar_button.connect("clicked", lambda *_: self.split_view.set_show_sidebar(True))
+        self.header.pack_start(self.sidebar_button)
         self.context_back = Gtk.Button(
             icon_name="go-previous-symbolic", tooltip_text="Back", visible=False
         )
@@ -667,13 +755,28 @@ class TubeFinWindow(Adw.ApplicationWindow):
         )
         self.subs_refresh.connect("clicked", lambda *_: self._refresh_subscriptions_view())
         self.header.pack_start(self.subs_refresh)
+        self.search_button = Gtk.Button(
+            icon_name="system-search-symbolic", tooltip_text="Search",
+            valign=Gtk.Align.CENTER, visible=False,
+        )
+        self.search_button.connect("clicked", self._focus_search)
+        self.header.pack_start(self.search_button)
 
         menu = Gio.Menu()
         menu.append("About TubeFin", "app.about")
         menu.append("Keyboard Shortcuts", "win.shortcuts")
+        menu.append("Customize Home…", "win.customize-home")
         menu.append("Settings", "win.settings")
-        menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu)
-        self.header.pack_end(menu_button)
+        watch = Gio.Menu()
+        watch.append("YouTube · SyncTube", "win.sync-room")
+        watch.append("Jellyfin · SyncPlay", "win.jellyfin-sync-room")
+        self.compact_menu = Gio.Menu()
+        self.compact_menu.append_submenu("Watch Together", watch)
+        self.compact_menu.append_section(None, menu)
+        self.menu_button = Gtk.MenuButton(
+            icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="Main Menu"
+        )
+        self.header.pack_end(self.menu_button)
         self.account_sync_status = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL, spacing=6
         )
@@ -774,8 +877,10 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.mini_player = self._build_mini_player()
         self.mini_player.set_visible(False)
         content.append(self.mini_player)
+        self.player_collapse = PlayerCollapse(self.player_video_frame, self.mini_play)
+        self.content_overlay.add_overlay(self.player_collapse)
 
-        return Adw.NavigationPage(title="Content", child=toolbar)
+        return toolbar
 
     def _build_home_page(self) -> Gtk.Widget:
         scroller = Gtk.ScrolledWindow(vexpand=True)
@@ -783,21 +888,22 @@ class TubeFinWindow(Adw.ApplicationWindow):
         scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroller.get_vadjustment().connect("value-changed", self._home_scroll_changed)
         scroller.get_vadjustment().connect("changed", self._home_scroll_changed)
+        scroller.connect("map", lambda view: self._home_scroll_changed(view.get_vadjustment()))
         self.home_view_size = (0, 0)
         scroller.add_tick_callback(self._home_size_tick)
         clamp = Adw.Clamp(maximum_size=2400, tightening_threshold=1600)
         clamp.set_margin_top(18)
-        clamp.set_margin_bottom(36)
+        clamp.set_margin_bottom(12)
         clamp.set_margin_start(24)
         clamp.set_margin_end(24)
         scroller.set_child(clamp)
 
-        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         clamp.set_child(content)
 
         self.home_pull_revealer = Gtk.Revealer()
         self.home_pull_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
-        pull_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pull_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_bottom=24)
         pull_row.set_halign(Gtk.Align.CENTER)
         self.home_pull_spinner = Gtk.Spinner()
         pull_row.append(self.home_pull_spinner)
@@ -821,7 +927,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         pull_gesture.connect("drag-end", self._home_pull_end)
         scroller.add_controller(pull_gesture)
 
-        signed_out = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        signed_out = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_bottom=24)
         self.home_signed_out = signed_out
         hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         hero.add_css_class("hero")
@@ -859,27 +965,49 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
         self.home_sections = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=28)
         content.append(self.home_sections)
-        self.recommendation_loading_row = Gtk.Box(
-            orientation=Gtk.Orientation.HORIZONTAL, spacing=8
+        self.home_empty = Adw.StatusPage(
+            icon_name="user-home-symbolic",
+            title="No Sections to Show",
+            visible=False,
+            vexpand=True,
         )
-        self.recommendation_loading_row.set_halign(Gtk.Align.CENTER)
+        customize = Gtk.Button(
+            label="Customize Home…", action_name="win.customize-home", halign=Gtk.Align.CENTER
+        )
+        customize.add_css_class("pill")
+        self.home_empty.set_child(customize)
+        content.append(self.home_empty)
+        # A homogeneous footer keeps the bottom scroll position stable while
+        # switching between progress, retry and the next batch of cards.
+        self.home_footer = Gtk.Stack(margin_top=12)
+        self.home_footer.add_named(Gtk.Box(), "idle")
+        loading = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
         self.recommendation_spinner = Gtk.Spinner()
-        self.recommendation_loading_row.append(self.recommendation_spinner)
-        recommendation_loading_label = Gtk.Label(
-            label="Downloading more recommendations…"
+        loading.append(self.recommendation_spinner)
+        self.home_loading_label = Gtk.Label()
+        self.home_loading_label.add_css_class("dim-label")
+        loading.append(self.home_loading_label)
+        self.home_footer.add_named(loading, "loading")
+        retry = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
+        self.recommendation_issue_label = Gtk.Label()
+        self.recommendation_issue_label.add_css_class("dim-label")
+        retry.append(self.recommendation_issue_label)
+        self.recommendation_retry = Gtk.Button(label="Try Again")
+        self.recommendation_retry.connect(
+            "clicked", lambda *_: self._load_more_recommendations(retry=True)
         )
-        recommendation_loading_label.add_css_class("dim-label")
-        self.recommendation_loading_row.append(recommendation_loading_label)
-        self.recommendation_loading_row.set_visible(False)
-        content.append(self.recommendation_loading_row)
+        retry.append(self.recommendation_retry)
+        self.home_footer.add_named(retry, "retry")
+        content.append(self.home_footer)
+        signed_out.connect("notify::visible", lambda *_: self._sync_home_visibility())
         return scroller
 
     def _build_browse_page(self) -> Gtk.Widget:
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
-        responsive = Adw.BreakpointBin(vexpand=True)
+        page = Gtk.ScrolledWindow(vexpand=True)
+        page.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        responsive = Adw.BreakpointBin(vexpand=True, width_request=270, height_request=180)
         responsive.set_child(page)
         self.youtube_search = self.global_search
-        self.jellyfin_search = self.global_search
         categories = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
         categories.add_css_class("browse-destinations")
         categories.set_halign(Gtk.Align.CENTER)
@@ -914,7 +1042,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             button.connect("clicked", lambda _button, value=key: self._open_browse_category(value))
             categories.append(button)
             self.browse_buttons[key] = button
-        page.append(categories)
+        page.set_child(categories)
         return responsive
 
     def _build_requests_page(self) -> Gtk.Widget:
@@ -956,11 +1084,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
     def _build_browse_category_page(self) -> Gtk.Widget:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        # Category navigation lives in the window header. Keep these widgets as
-        # non-rendered state holders for Jellyfin's nested folder history.
-        self.browse_category_heading = Gtk.Box(visible=False)
-        self.jellyfin_back = Gtk.Button(visible=False)
-        self.browse_category_title = Gtk.Label(label="Browse", xalign=0, hexpand=True)
         self.browse_channel_positions: dict[str, int] = {}
         self.browse_channel_alphabet = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL, spacing=2
@@ -1195,7 +1318,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         heading = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         heading.add_css_class("search-strip")
-        self.playlist_title = Gtk.Label(label="Playlist")
+        self.playlist_title = Gtk.Label(label="Playlist", ellipsize=Pango.EllipsizeMode.END)
         self.playlist_title.add_css_class("title-1")
         self.playlist_title.set_xalign(0)
         self.playlist_title.set_hexpand(True)
@@ -1266,7 +1389,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.offline_search.set_hexpand(True)
         self.offline_search.connect("search-changed", lambda *_: self._load_offline())
         toolbar.append(self.offline_search)
-        self.offline_usage = Gtk.Label()
+        self.offline_usage = Gtk.Label(ellipsize=Pango.EllipsizeMode.END)
         self.offline_usage.add_css_class("dim-label")
         toolbar.append(self.offline_usage)
         page.append(toolbar)
@@ -1463,10 +1586,10 @@ class TubeFinWindow(Adw.ApplicationWindow):
         channel_copy = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True
         )
-        self.channel_heading = Gtk.Label(xalign=0)
+        self.channel_heading = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
         self.channel_heading.add_css_class("title-2")
         channel_copy.append(self.channel_heading)
-        self.channel_subscriber_count = Gtk.Label(xalign=0)
+        self.channel_subscriber_count = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
         self.channel_subscriber_count.add_css_class("caption")
         self.channel_subscriber_count.add_css_class("dim-label")
         channel_copy.append(self.channel_subscriber_count)
@@ -1885,49 +2008,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
         GLib.idle_add(scroll)
 
-    def _build_jellyfin_page(self) -> Gtk.Widget:
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.jellyfin_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        self.jellyfin_toolbar.add_css_class("search-strip")
-        self.jellyfin_back = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Back")
-        self.jellyfin_back.set_sensitive(False)
-        self.jellyfin_back.connect("clicked", lambda *_: self._jellyfin_go_back())
-        self.jellyfin_toolbar.append(self.jellyfin_back)
-        self.jellyfin_search = Gtk.SearchEntry(placeholder_text="Search this library")
-        self.jellyfin_search.set_hexpand(True)
-        self.jellyfin_search.connect("activate", self._jellyfin_search_requested)
-        self.jellyfin_toolbar.append(self.jellyfin_search)
-        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh")
-        refresh.connect("clicked", lambda *_: self._load_jellyfin_current())
-        self.jellyfin_toolbar.append(refresh)
-        page.append(self.jellyfin_toolbar)
-
-        self.jellyfin_grid = MediaGrid(
-            self.thumbnails,
-            self._activate_item,
-            self._add_to_queue,
-            self._prebuffer_item,
-            on_mark_watched=self._mark_watched,
-            on_share=self._share_item,
-        )
-        page.append(self.jellyfin_grid)
-        if self.jellyfin.session:
-            self.jellyfin_grid.set_loading("Loading your library…")
-        else:
-            button = Gtk.Button(label="Connect to Jellyfin")
-            button.add_css_class("suggested-action")
-            button.add_css_class("pill")
-            button.set_halign(Gtk.Align.CENTER)
-            button.connect("clicked", lambda *_: self.open_connection())
-            self.jellyfin_grid.set_status(
-                "network-server-symbolic",
-                "Bring your own library",
-                "Connect to a Jellyfin server to browse and play your media.",
-                button,
-            )
-        return page
-
     def _build_player_page(self) -> Gtk.Widget:
+        from tubefin.mpv_player import MpvPlayer
+
         page = Gtk.Overlay()
         self.player_page_overlay = page
         player_column = Gtk.Box(
@@ -1974,7 +2057,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.player_scroller.set_child(player_content)
         player_column.append(self.player_scroller)
 
-        playback = Gtk.Overlay()
+        playback = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         playback.add_css_class("player-stage")
         playback.set_hexpand(True)
         stage = Gtk.Overlay()
@@ -1984,6 +2067,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.mpv_player = MpvPlayer(
             self._mpv_ready,
             self._mpv_error,
+            on_ended=self._playback_ended,
             on_previous=lambda: self._play_previous_queued(reveal_player=True),
             on_next=lambda: self._play_next_queued(reveal_player=True),
             on_fullscreen=self._toggle_fullscreen,
@@ -2004,6 +2088,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
             pointer_area=stage,
         )
         stage.set_child(self.mpv_player)
+        self.video_menu = Gtk.PopoverMenu.new_from_model(None)
+        self.video_menu.set_has_arrow(False)
+        self.video_menu.set_halign(Gtk.Align.START)
         self.fullscreen_title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
         self.fullscreen_title.add_css_class("fullscreen-title")
         self.fullscreen_title.set_halign(Gtk.Align.FILL)
@@ -2085,33 +2172,25 @@ class TubeFinWindow(Adw.ApplicationWindow):
         player_status_box.append(self.player_status)
         stage.add_overlay(player_status_box)
         self.player_status_box = player_status_box
-        stage_frame = VideoAspectFrame(self._normal_video_height_limit)
-        stage_frame.set_hexpand(True)
-        stage_frame.set_child(stage)
-        playback.set_child(stage_frame)
+        self.player_video_frame = Gtk.AspectFrame(
+            ratio=16 / 9, obey_child=False, hexpand=True, height_request=360, child=stage
+        )
+        playback.append(self.player_video_frame)
+        # Keep the document at the same scroll position when the bar is pinned.
+        self.player_controls_placeholder = Gtk.Box(visible=False)
+        controls_size = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.VERTICAL)
+        controls_size.add_widget(self.mpv_player.controls)
+        controls_size.add_widget(self.player_controls_placeholder)
+        playback.append(self.player_controls_placeholder)
 
         self.player_sidebar_width = 340
         self.player_sidebar_drag_width = self.player_sidebar_width
         self.player_sidebar_drag_page_x = None
         self.player_sidebar_drag_local_x = 0.0
         self.player_page_active = False
-        self.player_comments_panel = Gtk.Box(
-            orientation=Gtk.Orientation.HORIZONTAL,
-            spacing=0,
-            width_request=self.player_sidebar_width,
+        self.player_comments_panel, comments_content = self._build_player_sidebar(
+            "comments-sidebar"
         )
-        self.player_comments_panel.add_css_class("comments-sidebar")
-        self.player_comments_panel.set_halign(Gtk.Align.END)
-        self.player_comments_panel.set_valign(Gtk.Align.FILL)
-        self.player_comments_panel.set_vexpand(True)
-        self.player_comments_panel.set_visible(False)
-        comments_resize = self._player_sidebar_resize_handle()
-        self.player_comments_panel.append(comments_resize)
-        comments_content = Gtk.Box(
-            orientation=Gtk.Orientation.VERTICAL, spacing=10, hexpand=True
-        )
-        comments_content.add_css_class("player-sidebar-content")
-        self.player_comments_panel.append(comments_content)
         comments_heading = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         comments_title = Gtk.Label(label="Comments", xalign=0, hexpand=True)
         comments_title.add_css_class("title-2")
@@ -2201,23 +2280,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         comments_content.append(comments_scroller)
         self.content_overlay.add_overlay(self.player_comments_panel)
 
-        self.player_live_chat_panel = Gtk.Box(
-            orientation=Gtk.Orientation.HORIZONTAL,
-            spacing=0,
-            width_request=self.player_sidebar_width,
+        self.player_live_chat_panel, live_chat_content = self._build_player_sidebar(
+            "live-chat-sidebar"
         )
-        self.player_live_chat_panel.add_css_class("live-chat-sidebar")
-        self.player_live_chat_panel.set_halign(Gtk.Align.END)
-        self.player_live_chat_panel.set_valign(Gtk.Align.FILL)
-        self.player_live_chat_panel.set_vexpand(True)
-        self.player_live_chat_panel.set_visible(False)
-        live_chat_resize = self._player_sidebar_resize_handle()
-        self.player_live_chat_panel.append(live_chat_resize)
-        live_chat_content = Gtk.Box(
-            orientation=Gtk.Orientation.VERTICAL, spacing=10, hexpand=True
-        )
-        live_chat_content.add_css_class("player-sidebar-content")
-        self.player_live_chat_panel.append(live_chat_content)
         live_chat_heading = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL, spacing=8
         )
@@ -2264,23 +2329,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         live_chat_content.append(live_chat_input)
         self.content_overlay.add_overlay(self.player_live_chat_panel)
 
-        self.player_queue_panel = Gtk.Box(
-            orientation=Gtk.Orientation.HORIZONTAL,
-            spacing=0,
-            width_request=self.player_sidebar_width,
+        self.player_queue_panel, queue_content = self._build_player_sidebar(
+            "queue-sidebar"
         )
-        self.player_queue_panel.add_css_class("queue-sidebar")
-        self.player_queue_panel.set_halign(Gtk.Align.END)
-        self.player_queue_panel.set_valign(Gtk.Align.FILL)
-        self.player_queue_panel.set_vexpand(True)
-        self.player_queue_panel.set_visible(False)
-        queue_resize = self._player_sidebar_resize_handle()
-        self.player_queue_panel.append(queue_resize)
-        queue_content = Gtk.Box(
-            orientation=Gtk.Orientation.VERTICAL, spacing=10, hexpand=True
-        )
-        queue_content.add_css_class("player-sidebar-content")
-        self.player_queue_panel.append(queue_content)
         queue_heading = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         queue_title = Gtk.Label(label="Queue", xalign=0, hexpand=True)
         queue_title.add_css_class("title-2")
@@ -2292,11 +2343,22 @@ class TubeFinWindow(Adw.ApplicationWindow):
         queue_close.connect("clicked", lambda *_: self._close_player_sidebar())
         queue_heading.append(queue_close)
         queue_content.append(queue_heading)
+        self.queue_empty = Gtk.Label(label="Queue is empty", margin_top=12)
+        self.queue_empty.add_css_class("dim-label")
+        queue_content.append(self.queue_empty)
         queue_scroller = Gtk.ScrolledWindow(vexpand=True)
         queue_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.queue_list = Gtk.ListBox()
+        self.queue_model = Gtk.StringList.new([])
+        self.queue_titles: list[str] = []
+        self.queue_rows: dict[Gtk.ListItem, Gtk.Box] = {}
+        queue_factory = Gtk.SignalListItemFactory()
+        queue_factory.connect("setup", self._queue_row_setup)
+        queue_factory.connect("bind", self._queue_row_bind)
+        queue_factory.connect("unbind", self._queue_row_unbind)
+        self.queue_list = Gtk.ListView(
+            model=Gtk.NoSelection(model=self.queue_model), factory=queue_factory
+        )
         self.queue_list.add_css_class("queue-list")
-        self.queue_list.set_selection_mode(Gtk.SelectionMode.NONE)
         list_drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
         list_drop.set_preload(True)
         list_drop.connect("drop", self._drop_queue_at_end)
@@ -2328,7 +2390,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.player_title.set_hexpand(True)
         self.player_title.set_max_width_chars(1)
         details.append(self.player_title)
-        player_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        player_actions = Adw.WrapBox(child_spacing=12, line_spacing=10)
         channel_cluster = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL, spacing=10, hexpand=True
         )
@@ -2373,6 +2435,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.player_subscribe.connect("clicked", lambda *_: self._toggle_current_subscription())
         channel_cluster.append(self.player_subscribe)
         player_actions.append(channel_cluster)
+        actions = Gtk.Box(spacing=12)
+        player_actions.append(actions)
         save_current = Gtk.Button(
             icon_name="list-add-symbolic", tooltip_text="Save to playlist"
         )
@@ -2380,7 +2444,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         save_current.connect(
             "clicked", lambda *_: self.current_item and self._save_item(self.current_item)
         )
-        player_actions.append(save_current)
+        actions.append(save_current)
         share_current = Gtk.Button(
             icon_name="send-to-symbolic", tooltip_text="Copy share link"
         )
@@ -2388,7 +2452,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         share_current.connect(
             "clicked", lambda *_: self.current_item and self._share_item(self.current_item)
         )
-        player_actions.append(share_current)
+        actions.append(share_current)
         self.player_download = Gtk.Button(
             icon_name="folder-download-symbolic", tooltip_text="Download"
         )
@@ -2396,20 +2460,20 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.player_download.connect(
             "clicked", lambda *_: self.current_item and self._download_item(self.current_item)
         )
-        player_actions.append(self.player_download)
+        actions.append(self.player_download)
         self.player_refresh = Gtk.Button(
             icon_name="view-refresh-symbolic",
             tooltip_text="Refresh video (clear cache and reload)",
         )
         self.player_refresh.set_valign(Gtk.Align.CENTER)
         self.player_refresh.connect("clicked", lambda *_: self._refresh_current_video())
-        player_actions.append(self.player_refresh)
+        actions.append(self.player_refresh)
         self.player_comments_button = Gtk.ToggleButton(
             icon_name="user-available-symbolic", tooltip_text="Comments"
         )
         self.player_comments_button.set_valign(Gtk.Align.CENTER)
         self.player_comments_button.connect("toggled", self._toggle_player_comments)
-        player_actions.append(self.player_comments_button)
+        actions.append(self.player_comments_button)
         details.append(player_actions)
         self.player_actions = player_actions
         self.player_description = Gtk.Label(
@@ -2421,7 +2485,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.player_description.set_hexpand(True)
         details.append(self.player_description)
         player_content.append(details)
-        page.connect("notify::width", self._update_player_sidebar_layout)
+        self.player_view_size = None
+        page.add_tick_callback(self._player_size_tick)
         self._refresh_queue()
         return page
 
@@ -2435,10 +2500,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self._update_player_sidebar_layout()
 
     def _close_player_sidebar(self) -> None:
-        self.player_navigation_guard_until = time.monotonic() + 0.75
-        self.syncing_navigation = True
         self.navigation.unselect_all()
-        self.syncing_navigation = False
         if self.mpv_player:
             self.mpv_player.grab_focus()
         if self.player_comments_panel.get_visible():
@@ -2448,15 +2510,31 @@ class TubeFinWindow(Adw.ApplicationWindow):
         elif self.player_queue_panel.get_visible():
             self.queue_button.set_active(False)
 
-    def _player_sidebar_resize_handle(self) -> Gtk.Widget:
-        handle = Gtk.Box(width_request=10)
+    def _build_player_sidebar(self, css_class: str) -> tuple[Gtk.Overlay, Gtk.Box]:
+        panel = Gtk.Overlay(
+            width_request=self.player_sidebar_width, halign=Gtk.Align.END,
+            vexpand=True, visible=False,
+        )
+        panel.add_css_class(css_class)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, hexpand=True)
+        content.add_css_class("player-sidebar-content")
+        panel.set_child(content)
+        # The resize target fits inside the leading gutter without widening it.
+        handle = Gtk.Box(halign=Gtk.Align.START, tooltip_text="Drag to resize")
         handle.add_css_class("player-sidebar-resize-handle")
         handle.set_cursor_from_name("col-resize")
+        grip = Gtk.Box(
+            halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
+            hexpand=True, vexpand=True, can_target=False,
+        )
+        grip.add_css_class("player-sidebar-grip")
+        handle.append(grip)
         drag = Gtk.GestureDrag(button=1)
         drag.connect("drag-begin", self._player_sidebar_drag_begin)
         drag.connect("drag-update", self._player_sidebar_drag_update)
         handle.add_controller(drag)
-        return handle
+        panel.add_overlay(handle)
+        return panel, content
 
     def _player_sidebar_drag_begin(
         self, gesture: Gtk.GestureDrag, x: float, _y: float
@@ -2493,14 +2571,34 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self._comment_text_changed()
         self._update_player_sidebar_layout()
 
+    def _player_size_tick(self, _page: Gtk.Widget, _clock: Gdk.FrameClock) -> bool:
+        # The overlay itself may still have the previous sidebar's minimum
+        # width. Measure the viewport to allow it to shrink with the window.
+        frame = self.player_video_frame
+        size = (
+            self.content_overlay.get_width(), self.player_scroller.get_height(),
+            frame.get_width(), frame.get_height(), self.mpv_player.fullscreen_mode,
+        )
+        if size != self.player_view_size:
+            self.player_view_size = size
+            self._update_player_sidebar_layout()
+            # A height-only resize can leave the scrolled child at its previous
+            # allocation. Size from the viewport, even if the frame didn't move.
+            if self.mpv_player.fullscreen_mode:
+                frame.set_size_request(-1, -1)
+            elif frame.get_width() > 0 and (limit := self._normal_video_height_limit()):
+                frame.set_size_request(-1, min(round(frame.get_width() * 9 / 16), limit))
+            self._player_scroll_changed(self.player_scroller.get_vadjustment())
+        return GLib.SOURCE_CONTINUE
+
     def _update_player_sidebar_layout(self, *_args: object) -> None:
         visible = self.player_page_active and (
             self.player_comments_panel.get_visible()
             or self.player_live_chat_panel.get_visible()
             or self.player_queue_panel.get_visible()
         )
-        page_width = self.player_page_overlay.get_width()
-        if page_width > 0:
+        page_width = self.content_overlay.get_width()
+        if visible and page_width > 0:
             maximum = max(PLAYER_SIDEBAR_MIN_WIDTH, page_width - 80)
             if self.player_sidebar_width > maximum:
                 self.player_sidebar_width = maximum
@@ -2524,8 +2622,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.player_controls_host.set_margin_end(reserved)
 
     def _normal_video_height_limit(self) -> int | None:
-        if self._player_is_fullscreen():
-            return None
         viewport_height = self.player_scroller.get_height()
         if viewport_height <= 0:
             return None
@@ -2607,14 +2703,15 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.details_playlist.connect("clicked", lambda *_: self._save_detail_to_playlist())
         actions.append(self.details_playlist)
         hero.append(actions)
-        responsive = Adw.BreakpointBin()
-        responsive.set_child(hero)
+        content.append(hero)
+        # Let the scroll viewport measure the full height of the stacked hero.
+        responsive = Adw.BreakpointBin(width_request=270, height_request=160)
+        responsive.set_child(scroller)
         narrow = Adw.Breakpoint.new(
-            Adw.BreakpointCondition.parse("max-width: 720px")
+            Adw.BreakpointCondition.parse("max-width: 768px")
         )
         narrow.add_setter(hero, "orientation", Gtk.Orientation.VERTICAL)
         responsive.add_breakpoint(narrow)
-        content.append(responsive)
         self.details_series_loading = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL, spacing=8
         )
@@ -2629,7 +2726,88 @@ class TubeFinWindow(Adw.ApplicationWindow):
         )
         self.details_seasons.set_visible(False)
         content.append(self.details_seasons)
-        return scroller
+        return responsive
+
+    def _video_secondary_pressed(
+        self, gesture: Gtk.GestureClick, _count: int, x: float, y: float
+    ) -> None:
+        if not self.player_expanded or not self.mpv_player:
+            return
+        # Capture alongside the navigation gestures, which can retain the
+        # pointer across a page change. Leave other widgets' menus alone.
+        stage = self.player_video_frame.get_child()
+        target = self.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if not target or (target != stage and not target.is_ancestor(stage)):
+            return
+        ok, bounds = self.mpv_player.compute_bounds(self)
+        if ok and self._popup_video_menu(x - bounds.get_x(), y - bounds.get_y()):
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+
+    def _popup_video_menu(self, x: float, y: float) -> bool:
+        player = self.mpv_player
+        item = self.current_item
+        if not player or not item or not player.get_mapped() or self.video_menu.get_visible():
+            return False
+
+        model = Gio.Menu()
+        actions = Gio.SimpleActionGroup()
+
+        def action(
+            section: Gio.Menu, name: str, label: str, callback: Callable[[], None]
+        ) -> None:
+            command = Gio.SimpleAction.new(name, None)
+            command.connect("activate", lambda *_: callback())
+            actions.add_action(command)
+            section.append(label, f"video.{name}")
+
+        playback = Gio.Menu()
+        action(playback, "play", player.play_button.get_tooltip_text(), player.toggle_pause)
+        action(playback, "mute", player.mute_button.get_tooltip_text(), player.toggle_mute)
+        loop = Gio.SimpleAction.new_stateful(
+            "loop", None, GLib.Variant("b", self.loop_mode == "video")
+        )
+        loop.connect(
+            "notify::state",
+            lambda command, _: self._set_loop_mode(
+                "video" if command.get_state().get_boolean() else "off"
+            ),
+        )
+        actions.add_action(loop)
+        playback.append("Loop Video", "video.loop")
+        model.append_section(None, playback)
+
+        links = Gio.Menu()
+        if self._share_url(item):
+            action(links, "copy", "Copy Link", lambda: self._share_item(item))
+            if (item.payload.get("original_source") or item.source) == "youtube":
+                action(
+                    links, "copy-time", "Copy Link at Current Time",
+                    lambda: self._share_item(item, at_seconds=int(player.position)),
+                )
+        action(links, "save", "Save to Playlist…", lambda: self._save_item(item))
+        model.append_section(None, links)
+
+        view = Gio.Menu()
+        action(
+            view, "fullscreen",
+            "Exit Fullscreen" if self._player_is_fullscreen() else "Fullscreen",
+            self._toggle_fullscreen,
+        )
+        action(view, "minimize", "Minimize Player", self._leave_player)
+        model.append_section(None, view)
+
+        # Size the new model before attaching it. Otherwise a reused X11
+        # popup can omit section separators from its height and clip the last row.
+        if self.video_menu.get_parent():
+            self.video_menu.unparent()
+        self.video_menu.insert_action_group("video", actions)
+        self.video_menu.set_menu_model(model)
+        self.video_menu.set_parent(player)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        self.video_menu.set_pointing_to(rect)
+        self.video_menu.popup()
+        return True
 
     def _build_mini_player(self) -> Gtk.Widget:
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -2642,11 +2820,13 @@ class TubeFinWindow(Adw.ApplicationWindow):
             "clicked", lambda *_: self._play_previous_queued(reveal_player=False)
         )
         bar.append(self.mini_previous)
-        self.mini_play = Gtk.Button(
-            icon_name="media-playback-start-symbolic", tooltip_text="Play"
-        )
+        self.mini_play = self.mpv_player.new_play_button()
         self.mini_play.add_css_class("mini-control")
         self.mini_play.connect("clicked", lambda *_: self._mini_play_pause())
+        for prop in ("icon-name", "tooltip-text"):
+            self.mpv_player.play_button.bind_property(
+                prop, self.mini_play, prop, GObject.BindingFlags.SYNC_CREATE
+            )
         bar.append(self.mini_play)
         self.mini_next = Gtk.Button(
             icon_name="media-skip-forward-symbolic", tooltip_text="Next"
@@ -2677,20 +2857,20 @@ class TubeFinWindow(Adw.ApplicationWindow):
         bar.append(close)
         return bar
 
-    def _navigation_changed(self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
-        if not row or self.syncing_navigation:
-            return
-        if time.monotonic() < self.player_navigation_guard_until:
-            self.syncing_navigation = True
-            self.navigation.unselect_all()
-            self.syncing_navigation = False
-            return
+    def _navigation_activated(self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
         name = row.get_name()
-        # Gtk.ListBox may emit the selected row again after focus/layout
-        # changes. A duplicate must not unwind a player or details page.
         if name == self.active_navigation:
+            self._close_navigation()
             return
         self._select_page(name)
+
+    def _navigation_selection_changed(
+        self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow | None
+    ) -> None:
+        if row and row.get_name() != self.active_navigation:
+            # A click activates the row after selecting it. Let that finish
+            # before restoring the active page's highlight on focus changes.
+            GLib.idle_add(lambda: self._select_navigation_row(self.active_navigation))
 
     def _select_page(self, name: str, *, record: bool = True) -> None:
         titles = {
@@ -2723,31 +2903,19 @@ class TubeFinWindow(Adw.ApplicationWindow):
             return
         self._set_visible_page(name, record=record)
         self.active_navigation = name
-        selected = self.navigation.get_selected_row()
-        if not selected or selected.get_name() != name:
-            row = self.navigation.get_first_child()
-            while row and row.get_name() != name:
-                row = row.get_next_sibling()
-            if row:
-                self.syncing_navigation = True
-                self.navigation.select_row(row)
-                self.syncing_navigation = False
-            else:
-                self.syncing_navigation = True
-                self.navigation.unselect_all()
-                self.syncing_navigation = False
+        self._select_navigation_row(name)
         title, subtitle = titles[name]
         self.window_title.set_title(title)
         self.window_title.set_subtitle(subtitle)
-        self.split_view.set_show_content(True)
+        self._close_navigation()
         self.mini_player.set_visible(bool(self.current_item or self.queue))
         if name == "browse":
             self.browse_mode = "movies" if self._jellyfin_syncplay_active() else "youtube"
             self.global_search.set_placeholder_text(
                 "Search Jellyfin" if self._jellyfin_syncplay_active() else "Search YouTube"
             )
-            if not self._jellyfin_syncplay_active():
-                GLib.idle_add(self.global_search.grab_focus)
+            if not self._jellyfin_syncplay_active() and not self.search_button.get_visible():
+                self.global_search.grab_focus()
         elif name == "library":
             self._load_library()
         elif name == "subscriptions":
@@ -2761,68 +2929,99 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 Adw.Toast(title="Leave the Jellyfin watch party to search YouTube")
             )
             return
-        if self._visible_page_name() != "browse-category":
-            self.browse_mode = "youtube"
-        self.active_navigation = "browse"
-        self._select_navigation_row("browse")
-        if self.youtube.playlist_id_from_url(entry.get_text()):
-            self._open_youtube_playlist(entry.get_text().strip())
-        elif self.youtube.video_id_from_url(entry.get_text()):
-            self._youtube_search_requested(entry)
-        elif self.browse_mode == "channels":
-            query = entry.get_text().strip()
-            if not query:
-                return
-            self.browse_search_results = True
-            self.browse_category_heading.set_visible(False)
-            self.window_title.set_title("Channel search")
-            self.window_title.set_subtitle("")
-            cache_key = f"youtube:channel-search:{query.casefold()}"
-            if cached := self._browse_cache_get(cache_key):
-                self._youtube_channels_loaded(cached)
-                return
-            self.youtube_grid.set_loading(f"Searching channels for “{query}”…")
-            run_async(
-                lambda: self._youtube_search(query, channels=True),
-                lambda items: self._youtube_channels_loaded(items, cache_key),
-                lambda error: self._grid_error(self.youtube_grid, error),
-            )
-        elif self.browse_mode == "youtube":
-            self._youtube_search_requested(entry)
-        else:
-            self._jellyfin_search_requested(entry)
+        query = entry.get_text().strip()
+        if self.youtube.playlist_id_from_url(query):
+            self._open_youtube_playlist(query)
+            return
+        location = self.browse_location if self._visible_page_name() == "browse-category" else None
+        if not location or self.youtube.video_id_from_url(query):
+            location = BrowseLocation("youtube", search_filter=self.search_filter)
+        if not query and location.category == "youtube":
+            return
+        self._visit_browse_location(replace(location, query=query))
 
     def _open_browse_category(self, category: str) -> None:
-        if self._synctube_active() and category in {"movies", "shows"}:
+        self._visit_browse_location(BrowseLocation(category))
+
+    def _visit_browse_location(self, location: BrowseLocation) -> None:
+        if not self._browse_allowed(location):
             self._select_page("browse", record=False)
             return
-        if self._jellyfin_syncplay_active() and category in {"youtube", "channels"}:
-            self._select_page("browse", record=False)
-            return
+        self._set_visible_page("browse-category", changed=location != self.browse_location)
+        self._load_browse_location(location, autoplay_link=True)
+
+    def _browse_allowed(self, location: BrowseLocation) -> bool:
+        if location.category in {"movies", "shows"}:
+            return not self._synctube_active()
+        return not self._jellyfin_syncplay_active()
+
+    def _load_browse_location(
+        self, location: BrowseLocation, *, autoplay_link: bool = False
+    ) -> None:
+        # All categories, folders and searches share one grid. Invalidate
+        # pending callbacks even when the new destination is already cached.
+        self.search_request_id += 1
+        request_id = self.search_request_id
+        self.browse_location = location
+        category, query = location.category, location.query
         self.browse_mode = category
-        self.browse_search_results = False
-        self.search_filter_bar.set_visible(False)
-        self.browse_category_heading.set_visible(True)
-        self.jellyfin_history.clear()
-        self.jellyfin_parent_id = ""
-        self.jellyfin_back.set_label("Browse")
-        self.global_search.set_placeholder_text(f"Search {category}")
-        self.browse_category_title.set_label(category.title())
+        self.browse_search_results = bool(query)
+        self.global_search.set_placeholder_text(
+            "Search YouTube" if category == "youtube" else f"Search {category}"
+        )
+        if self.global_search.get_text() != query:
+            self.global_search.set_text(query)
         self.browse_channel_alphabet_scroller.set_visible(False)
-        self._set_visible_page("browse-category")
-        if category == "channels":
-            cache_key = "youtube:subscriptions"
-            if cached := self._browse_cache_get(cache_key):
-                self._youtube_channels_loaded(cached)
+        self.search_filter_bar.set_visible(False)
+        if category == "youtube":
+            self.window_title.set_title("Search")
+            self.window_title.set_subtitle("")
+            video_id = self.youtube.video_id_from_url(query)
+            if video_id:
+                item = MediaItem(
+                    id=video_id,
+                    title="YouTube video",
+                    subtitle="YouTube",
+                    source="youtube",
+                    thumbnail_url=f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                    payload={"webpage_url": f"https://www.youtube.com/watch?v={video_id}"},
+                )
+                self.youtube_grid.set_loading("Opening YouTube video…")
+                run_async(
+                    lambda: self.youtube.details(item),
+                    lambda details: self._youtube_link_loaded(details, request_id, autoplay_link),
+                    lambda error: self._browse_error(request_id, error),
+                )
                 return
-            self.youtube_grid.set_loading("Loading YouTube channels…")
-            run_async(
-                self._browse_youtube_channels,
-                lambda items: self._youtube_channels_loaded(items, cache_key),
-                lambda error: self._grid_error(self.youtube_grid, error),
-            )
-            return
-        if not self.jellyfin.session:
+            self.search_filter = location.search_filter
+            self.syncing_search_filter = True
+            self.search_filter_buttons[self.search_filter].set_active(True)
+            self.syncing_search_filter = False
+            self.search_filter_bar.set_visible(True)
+            cache_key = f"youtube:{self.search_filter}-search:{query.casefold()}"
+            if self.search_filter == "playlists":
+                self._load_browse_items(
+                    cache_key, f"Searching playlists for “{query}”…",
+                    lambda: self.youtube.search_playlists(query), self._youtube_results,
+                )
+            elif self.search_filter == "channels":
+                self._search_channels(query)
+            else:
+                self._load_browse_items(
+                    cache_key, f"Searching for “{query}”…",
+                    lambda: self._youtube_search(query), self._youtube_results,
+                )
+        elif category == "channels":
+            if query:
+                self.window_title.set_title("Channel search")
+                self.window_title.set_subtitle("")
+                self._search_channels(query)
+            else:
+                self._load_browse_items(
+                    "youtube:subscriptions", "Loading YouTube channels…",
+                    self._browse_youtube_channels, self._youtube_channels_loaded,
+                )
+        elif not self.jellyfin.session:
             connect = Gtk.Button(label="Connect Jellyfin")
             connect.add_css_class("suggested-action")
             connect.connect("clicked", lambda *_: self.open_connection())
@@ -2832,17 +3031,58 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 f"Connect your server to browse {category}.",
                 connect,
             )
-            return
-        cache_key = f"jellyfin:{self.jellyfin.session.user_id}:category:{category}"
-        if cached := self._browse_cache_get(cache_key):
-            self._jellyfin_results(cached)
-            return
-        self.jellyfin_grid.set_loading(f"Loading {category}…")
-        run_async(
-            lambda: self.jellyfin.browse(category),
-            lambda items: self._jellyfin_results(items, cache_key),
-            lambda error: self._grid_error(self.jellyfin_grid, error),
+        else:
+            prefix = f"jellyfin:{self.jellyfin.session.user_id}"
+            parent_id = location.parent_id
+            if query:
+                self._load_browse_items(
+                    f"{prefix}:search:{parent_id}:{query.casefold()}",
+                    f"Searching for “{query}”…",
+                    lambda: self.jellyfin.get_items(parent_id, query), self._jellyfin_results,
+                )
+            elif parent_id:
+                self._load_browse_items(
+                    f"{prefix}:parent:{parent_id}", "Loading your library…",
+                    lambda: self.jellyfin.get_items(parent_id), self._jellyfin_results,
+                )
+            else:
+                self._load_browse_items(
+                    f"{prefix}:category:{category}", f"Loading {category}…",
+                    lambda: self.jellyfin.browse(category), self._jellyfin_results,
+                )
+
+    def _search_channels(self, query: str) -> None:
+        self._load_browse_items(
+            f"youtube:channels-search:{query.casefold()}",
+            f"Searching channels for “{query}”…",
+            lambda: self._youtube_search(query, channels=True), self._youtube_channels_loaded,
         )
+
+    def _load_browse_items(
+        self,
+        key: str,
+        message: str,
+        operation: Callable[[], list[MediaItem]],
+        display: Callable[[list[MediaItem]], bool],
+    ) -> None:
+        if (cached := self._browse_cache_get(key)) is not None:
+            display(cached)
+            return
+        request_id = self.search_request_id
+        self.youtube_grid.set_loading(message)
+
+        def loaded(items: list[MediaItem]) -> bool:
+            if request_id != self.search_request_id:
+                return GLib.SOURCE_REMOVE
+            self._browse_cache_put(key, items)
+            return display(items)
+
+        run_async(operation, loaded, lambda error: self._browse_error(request_id, error))
+
+    def _browse_error(self, request_id: int, error: Exception) -> bool:
+        if request_id != self.search_request_id:
+            return GLib.SOURCE_REMOVE
+        return self._grid_error(self.youtube_grid, error)
 
     def _browse_youtube_channels(self) -> list[MediaItem]:
         return [
@@ -2984,6 +3224,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self._update_account_sync_status()
         if self.clearing_all_data or not self.youtube_sync_settings["history_enabled"]:
             return GLib.SOURCE_REMOVE
+        if sum(self.feed_preferences.watch(item) for item in items):
+            self._save_feed()
+            self._prune_feed()
         changed = self.history.merge_remote(items)
         visible = self._visible_page_name()
         if changed and visible == "library":
@@ -3036,16 +3279,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self._youtube_channels_loaded(channels)
         return GLib.SOURCE_REMOVE
 
-    def _youtube_channels_loaded(
-        self,
-        items: list[MediaItem],
-        cache_key: str = "",
-        request_id: int | None = None,
-    ) -> bool:
-        if request_id is not None and request_id != self.search_request_id:
-            return GLib.SOURCE_REMOVE
-        if cache_key:
-            self._browse_cache_put(cache_key, items)
+    def _youtube_channels_loaded(self, items: list[MediaItem]) -> bool:
         self.browse_channel_positions = self._alphabet_positions(
             [item.title for item in items]
         )
@@ -3062,20 +3296,14 @@ class TubeFinWindow(Adw.ApplicationWindow):
             )
         return GLib.SOURCE_REMOVE
 
-    def _browse_destination_back(self) -> None:
-        if self.jellyfin_history:
-            self._jellyfin_go_back()
-        elif not self._go_back():
-            self._select_page("browse")
-
     def _select_navigation_row(self, name: str) -> None:
         row = self.navigation.get_first_child()
         while row and row.get_name() != name:
             row = row.get_next_sibling()
-        if row and self.navigation.get_selected_row() != row:
-            self.syncing_navigation = True
+        if not row:
+            self.navigation.unselect_all()
+        elif self.navigation.get_selected_row() != row:
             self.navigation.select_row(row)
-            self.syncing_navigation = False
 
     def _load_library(self) -> None:
         self._clear_box(self.library_history)
@@ -3342,9 +3570,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 "No history yet",
                 "Videos you play will appear here.",
             )
+        self._set_visible_page("history")
         self.window_title.set_title("History")
         self.window_title.set_subtitle("")
-        self._set_visible_page("history")
 
     def _history_display_items(self, limit: int) -> list[MediaItem]:
         lookup: dict[str, ChannelSubscription] = {}
@@ -3401,90 +3629,18 @@ class TubeFinWindow(Adw.ApplicationWindow):
             return replace(item, payload=payload)
         return item
 
-    def _youtube_search_requested(self, entry: Gtk.SearchEntry) -> None:
-        query = entry.get_text().strip()
-        if not query:
-            return
-        if self.youtube.playlist_id_from_url(query):
-            self._open_youtube_playlist(query)
-            return
-        self.browse_mode = "youtube"
-        self.browse_channel_alphabet_scroller.set_visible(False)
-        self.browse_search_results = True
-        self.browse_category_heading.set_visible(False)
-        self.window_title.set_title("Search")
-        self.window_title.set_subtitle("")
-        self._set_visible_page("browse-category")
-        video_id = self.youtube.video_id_from_url(query)
-        if video_id:
-            self.search_filter_bar.set_visible(False)
-            webpage_url = f"https://www.youtube.com/watch?v={video_id}"
-            item = MediaItem(
-                id=video_id,
-                title="YouTube video",
-                subtitle="YouTube",
-                source="youtube",
-                thumbnail_url=f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
-                payload={"webpage_url": webpage_url},
-            )
-            self.youtube_grid.set_loading("Opening YouTube video…")
-            run_async(
-                lambda: self.youtube.details(item),
-                self._youtube_link_loaded,
-                lambda error: self._grid_error(self.youtube_grid, error),
-            )
-            return
-        self.search_query = query
-        self.search_filter_bar.set_visible(True)
-        self._run_search_query()
-
     def _search_filter_changed(self, value: str) -> None:
         if self.syncing_search_filter or value == self.search_filter:
             return
         self.search_filter = value
-        if self.search_query:
-            self._run_search_query()
+        if self.browse_location and self.browse_location.category == "youtube":
+            self._load_browse_location(replace(self.browse_location, search_filter=value))
 
-    def _run_search_query(self) -> None:
-        query = self.search_query
-        if not query:
-            return
-        filter_value = self.search_filter
-        self.search_request_id += 1
-        request_id = self.search_request_id
-        cache_key = f"youtube:{filter_value}-search:{query.casefold()}"
-        if filter_value == "channels":
-            if cached := self._browse_cache_get(cache_key):
-                self._youtube_channels_loaded(cached, request_id=request_id)
-                return
-            self.youtube_grid.set_loading(f"Searching channels for “{query}”…")
-            run_async(
-                lambda: self._youtube_search(query, channels=True),
-                lambda items: self._youtube_channels_loaded(
-                    items, cache_key, request_id
-                ),
-                lambda error: self._grid_error(self.youtube_grid, error),
-            )
-            return
-        if cached := self._browse_cache_get(cache_key):
-            self._youtube_results(cached, request_id=request_id)
-            return
-        if filter_value == "playlists":
-            self.youtube_grid.set_loading(f"Searching playlists for “{query}”…")
-            run_async(
-                lambda: self.youtube.search_playlists(query),
-                lambda items: self._youtube_results(items, cache_key, request_id),
-                lambda error: self._grid_error(self.youtube_grid, error),
-            )
-            return
-        self.youtube_grid.set_loading(f"Searching for “{query}”…")
-        run_async(
-            lambda: self._youtube_search(query),
-            lambda items: self._youtube_results(items, cache_key, request_id),
-            lambda error: self._grid_error(self.youtube_grid, error),
-        )
-
-    def _youtube_link_loaded(self, details: VideoDetails) -> bool:
+    def _youtube_link_loaded(
+        self, details: VideoDetails, request_id: int, autoplay: bool
+    ) -> bool:
+        if request_id != self.search_request_id:
+            return GLib.SOURCE_REMOVE
         if details.availability != Availability.PUBLIC:
             self.youtube_grid.set_status(
                 "dialog-error-symbolic",
@@ -3492,20 +3648,13 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 details.availability_message or "This video cannot be played.",
             )
             return GLib.SOURCE_REMOVE
-        self._play_selected(details.item)
+        self._youtube_results([details.item])
+        if autoplay and self._visible_page_name() == "browse-category":
+            self._play_selected(details.item)
         return GLib.SOURCE_REMOVE
 
-    def _youtube_results(
-        self,
-        items: list[MediaItem],
-        cache_key: str = "",
-        request_id: int | None = None,
-    ) -> bool:
-        if request_id is not None and request_id != self.search_request_id:
-            return GLib.SOURCE_REMOVE
+    def _youtube_results(self, items: list[MediaItem]) -> bool:
         self.browse_channel_alphabet_scroller.set_visible(False)
-        if cache_key:
-            self._browse_cache_put(cache_key, items)
         if items:
             self.youtube_grid.set_items(items)
         else:
@@ -3543,10 +3692,14 @@ class TubeFinWindow(Adw.ApplicationWindow):
         toast.connect("button-clicked", lambda *_: self._cancel_home_reload())
         self.home_reload_toast = toast
         self.toast_overlay.add_toast(toast)
-        feed = self.youtube.recommendation_feed() if self.youtube_browser_session else None
+        feed = (
+            self.youtube.recommendation_feed()
+            if self.youtube_browser_session and "recommendations" not in self.hidden_home_sections
+            else None
+        )
         self.home_reload_feed = feed
         run_async(
-            lambda: feed.read_page() if feed else None,
+            lambda: feed.read_page(self._feed_limit()) if feed else None,
             lambda page: self._home_reload_ready(serial, feed, page),
             lambda error: self._home_reload_error(serial, error),
         )
@@ -3597,7 +3750,13 @@ class TubeFinWindow(Adw.ApplicationWindow):
         now = time.monotonic()
         stopped = now - self.home_last_scroll >= 0.35
         self.home_last_scroll = now
-        if self.home_scroller.get_vadjustment().get_value() > 0.5:
+        adjustment = self.home_scroller.get_vadjustment()
+        if (
+            dy > 0 and stopped and self.recommendation_issue
+            and adjustment.get_value() + adjustment.get_page_size() >= adjustment.get_upper() - 0.5
+        ):
+            self._load_more_recommendations(retry=True)
+        if adjustment.get_value() > 0.5:
             self.home_top_blocked = True
             self.home_pull_distance = 0.0
             return False
@@ -3655,6 +3814,15 @@ class TubeFinWindow(Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def _set_home_section(self, key: str, shelf: SectionShelf) -> None:
+        if key in self.home_section_order:
+            hide = Gtk.Button(
+                icon_name="view-conceal-symbolic",
+                tooltip_text=f"Hide {HOME_SECTION_TITLES[key]} from Home",
+                valign=Gtk.Align.CENTER,
+            )
+            hide.add_css_class("flat")
+            hide.connect("clicked", self._hide_home_section, key)
+            shelf.heading.append(hide)
         self.home_section_widgets[key] = shelf
         self._rebuild_home_sections()
 
@@ -3666,9 +3834,63 @@ class TubeFinWindow(Adw.ApplicationWindow):
             shelf = self.home_section_widgets.get(key)
             if shelf:
                 self.home_sections.append(shelf)
+        self._sync_home_visibility()
 
-    def _load_home_sections(self, *, refresh_channel_feeds: bool = False,
-                            ready_feed=None, ready_page=None) -> None:
+    def _sync_home_visibility(self) -> None:
+        visible = []
+        for key, shelf in self.home_section_widgets.items():
+            show = key not in self.hidden_home_sections and shelf.has_items()
+            shelf.set_visible(show)
+            if show:
+                visible.append(shelf)
+        for shelf in visible:
+            shelf.set_heading_visible(len(visible) > 1)
+        self.home_sections.set_visible(bool(visible))
+        show_recommendations = "recommendations" not in self.hidden_home_sections
+        recommendations = self.recommendation_loading and show_recommendations
+        issue = self.recommendation_issue if show_recommendations else ""
+        loading = recommendations or bool(self.pending_home_sections - self.hidden_home_sections)
+        self.home_loading_label.set_label(
+            "Loading more videos…" if recommendations and visible else "Loading Home…"
+        )
+        self.recommendation_issue_label.set_label(issue)
+        footer = "retry" if issue else "loading" if loading else "idle"
+        self.home_footer.set_visible_child_name(footer)
+        self.recommendation_spinner.set_spinning(loading and not issue)
+        self.home_empty.set_visible(
+            not visible and not loading and not issue and not self.home_signed_out.get_visible()
+        )
+
+    def _hide_home_section(self, _button: Gtk.Button, key: str) -> None:
+        if self._set_home_section_visible(key, False):
+            toast = Adw.Toast(title="Section hidden from Home", button_label="Undo")
+            toast.connect("button-clicked", lambda *_: self._set_home_section_visible(key, True))
+            self.toast_overlay.add_toast(toast)
+
+    def _set_home_section_visible(self, key: str, visible: bool) -> bool:
+        if visible == (key not in self.hidden_home_sections):
+            return True
+        hidden = self.hidden_home_sections.copy()
+        if visible:
+            hidden.discard(key)
+        else:
+            hidden.add(key)
+        try:
+            self.config.save_hidden_home_sections(hidden)
+        except OSError:
+            self.toast_overlay.add_toast(Adw.Toast(title="Could not save Home sections"))
+            return False
+        self.hidden_home_sections = hidden
+        self._sync_home_visibility()
+        if visible and key not in self.home_section_widgets:
+            self._populate_home_sections({key})
+        if visible and key == "recommendations":
+            self._home_scroll_changed(self.home_scroller.get_vadjustment())
+        return True
+
+    def _load_home_sections(
+        self, *, refresh_channel_feeds: bool = False, ready_feed=None, ready_page=None
+    ) -> None:
         if self.home_pull_refreshing:
             self._cancel_home_reload()
         if self.recommendation_feed:
@@ -3676,23 +3898,58 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.recommendation_feed = ready_feed
         self._clear_box(self.home_sections)
         self.home_section_widgets = {}
+        self.pending_home_sections.clear()
         self.recommendation_generation += 1
         self.recommendation_shelf = None
         self.recommendation_items = []
-        self.recommendation_next = 1
+        self.recommendation_seen_ids.clear()
+        self.feed_preferences.passed.clear()
         self.recommendation_loading = False
-        self.recommendation_exhausted = False
-        self.recommendation_spinner.stop()
-        self.recommendation_loading_row.set_visible(False)
+        self.recommendation_misses = 0
+        self.recommendation_issue = ""
         signed_in = bool(
             self.active_oauth_account
             or (self.jellyfin.session and not self._synctube_active())
             or self.youtube_browser_session
         )
         self.home_signed_out.set_visible(not signed_in)
+        self._sync_home_visibility()
+        self._populate_home_sections(
+            set(self.home_section_order) - self.hidden_home_sections,
+            refresh_channel_feeds=refresh_channel_feeds,
+            ready_page=ready_page,
+        )
+        if (
+            self.active_oauth_account or self.youtube_browser_session
+        ) and self.subscriptions.list():
+            self._request_subscription_update_check()
+
+    def _fetch_home_sections(
+        self, keys: set[str], operation: Callable[[], Any], append: Callable[[Any], bool]
+    ) -> None:
+        # A hide/show cycle can finish before the original request does.
+        if self.pending_home_sections.intersection(keys):
+            return
+        generation = self.recommendation_generation
+        self.pending_home_sections.update(keys)
+        self._sync_home_visibility()
+
+        def finish(result: Any) -> bool:
+            if generation == self.recommendation_generation:
+                self.pending_home_sections.difference_update(keys)
+                if result is not None:
+                    append(result)
+                self._sync_home_visibility()
+            return GLib.SOURCE_REMOVE
+
+        run_async(operation, finish, lambda _error: finish(None))
+
+    def _populate_home_sections(
+        self, wanted: set[str], *, refresh_channel_feeds: bool = False, ready_page=None
+    ) -> None:
         history = [
             self._refresh_stored_artwork(item)
-            for item in self.history.continue_watching()
+            for item in (self.history.continue_watching() if "local_history" in wanted else [])
             if not self._is_jellyfin_music_item(item)
             if not self._synctube_active() or item.source != "jellyfin"
             if not self._jellyfin_syncplay_active() or item.source != "youtube"
@@ -3711,18 +3968,21 @@ class TubeFinWindow(Adw.ApplicationWindow):
                     avatar_resolver=self.youtube.channel_avatar,
                     on_download=self._download_item,
                     expand_cards=True,
+                    show_dates=True,
                     on_mark_watched=self._mark_watched,
                     on_share=self._share_item,
                     on_preview=self._prebuffer_item,
                 )
             )
-        downloaded = [self._offline_item(record) for record in self.offline.list()]
-        downloaded = [
-            item
-            for item in downloaded
-            if item.playable and not self._is_marked_watched(item)
-        ][:12]
-        if downloaded and not self._jellyfin_syncplay_active():
+        downloaded = []
+        if "offline" in wanted and not self._jellyfin_syncplay_active():
+            for record in self.offline.list():
+                item = self._offline_item(record)
+                if item.playable and not self._is_marked_watched(item):
+                    downloaded.append(item)
+                    if len(downloaded) == 12:
+                        break
+        if downloaded:
             self._set_home_section(
                 "offline",
                 SectionShelf(
@@ -3736,34 +3996,45 @@ class TubeFinWindow(Adw.ApplicationWindow):
                     avatar_resolver=self.youtube.channel_avatar,
                     on_download=self._download_item,
                     expand_cards=True,
+                    show_dates=True,
                     on_mark_watched=self._mark_watched,
                     on_share=self._share_item,
                 )
             )
-        if self.jellyfin.session and not self._synctube_active():
-            run_async(
+        if (
+            wanted.intersection({"jellyfin_continue", "jellyfin_recent"})
+            and self.jellyfin.session and not self._synctube_active()
+        ):
+            self._fetch_home_sections(
+                {"jellyfin_continue", "jellyfin_recent"},
                 self.jellyfin.get_home,
                 self._append_jellyfin_home,
-                lambda _error: None,
             )
-        if self.youtube_browser_session and not self._jellyfin_syncplay_active():
+        if self._jellyfin_syncplay_active():
+            return
+        if self.youtube_browser_session:
+            if "recommendations" not in wanted:
+                return
             if ready_page is not None:
                 self._recommendations_loaded(self.recommendation_generation, *ready_page)
             else:
                 self._load_more_recommendations()
-        elif self.active_oauth_account and not self._jellyfin_syncplay_active():
-            run_async(
+        elif self.active_oauth_account:
+            if "youtube_activity" not in wanted:
+                return
+            self._fetch_home_sections(
+                {"youtube_activity"},
                 lambda: self._account_feed_items("history"),
                 lambda items: self._append_home_section(
                     "Subscription Activity · Provided by YouTube", items,
                     "youtube_activity",
                 ),
-                lambda _error: None,
             )
-        elif not self._jellyfin_syncplay_active():
+        elif "watched_channels" in wanted:
             channels = self.history.recent_channels(3)
             if channels:
-                run_async(
+                self._fetch_home_sections(
+                    {"watched_channels"},
                     lambda: self._watched_channel_videos(
                         channels, refresh=refresh_channel_feeds
                     ),
@@ -3771,12 +4042,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
                         "From Channels You Watched · Ranked locally", items,
                         "watched_channels",
                     ),
-                    lambda _error: None,
                 )
-        if (
-            self.active_oauth_account or self.youtube_browser_session
-        ) and self.subscriptions.list():
-            self._request_subscription_update_check()
 
     def _watched_channel_videos(
         self, channel_urls: list[str], *, refresh: bool
@@ -3881,10 +4147,27 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
     def _update_recommendation_window(self) -> bool:
         self.home_window_update_pending = False
-        if isinstance(self.recommendation_shelf, RecommendationShelf):
-            if not self.recommendation_shelf.revealer.get_reveal_child():
+        if not self.home_scroller.get_mapped() or "recommendations" in self.hidden_home_sections:
+            return GLib.SOURCE_REMOVE
+        shelf = self.recommendation_shelf
+        if isinstance(shelf, RecommendationShelf):
+            if not shelf.revealer.get_reveal_child():
                 return GLib.SOURCE_REMOVE
-            self.recommendation_shelf.update_window(self.home_scroller)
+            first, last = shelf.visible_range
+            width = shelf.viewport_width
+            shelf.update_window(self.home_scroller)
+            end = min(last, shelf.visible_range[0])
+            if (
+                width == shelf.viewport_width
+                and end > first
+                and self._visible_page_name() == "home"
+                and self.feed_preferences.pass_over(shelf.items[first:end])
+                and not self.feed_save_timer
+            ):
+                self.feed_save_timer = GLib.timeout_add_seconds(3, self._save_feed)
+            # GTK's adjustment may still describe the page before the latest append.
+            if shelf.items and shelf.window_range[1] < len(shelf.items):
+                return GLib.SOURCE_REMOVE
         adjustment = self.home_scroller.get_vadjustment()
         if adjustment.get_page_size() > 0 and (
             adjustment.get_value() + 2 * adjustment.get_page_size() >= adjustment.get_upper()
@@ -3892,24 +4175,27 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self._load_more_recommendations()
         return GLib.SOURCE_REMOVE
 
-    def _load_more_recommendations(self) -> None:
+    def _load_more_recommendations(self, *, retry: bool = False) -> None:
         if (
             not self.youtube_browser_session
+            or "recommendations" in self.hidden_home_sections
             or self._jellyfin_syncplay_active()
             or self.recommendation_loading
             or self.home_pull_refreshing
-            or self.recommendation_exhausted
+            or (self.recommendation_issue and not retry)
         ):
             return
+        if retry:
+            self.recommendation_misses = 0
+            self.recommendation_issue = ""
         self.recommendation_loading = True
-        self.recommendation_spinner.start()
-        self.recommendation_loading_row.set_visible(True)
+        self._sync_home_visibility()
         if self.recommendation_feed is None:
             self.recommendation_feed = self.youtube.recommendation_feed()
         feed = self.recommendation_feed
         generation = self.recommendation_generation
         run_async(
-            feed.read_page,
+            lambda: feed.read_page(self._feed_limit()),
             lambda page: self._recommendations_loaded(generation, *page),
             lambda error: self._recommendations_error(generation, error),
         )
@@ -3923,18 +4209,29 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if generation != self.recommendation_generation:
             return GLib.SOURCE_REMOVE
         self.recommendation_loading = False
-        self.recommendation_spinner.stop()
-        self.recommendation_loading_row.set_visible(False)
-        existing = {item.id for item in self.recommendation_items}
+        # A continuation chain is finite. Start a new one on demand without
+        # discarding the scroll position or bringing back dismissed videos.
+        if exhausted:
+            self.recommendation_feed = None
         fresh = []
         for item in items:
-            if item.id and item.id not in existing and not self._is_marked_watched(item):
-                existing.add(item.id)
+            if (
+                item.id and item.id not in self.recommendation_seen_ids
+                and self.feed_preferences.allows(item, self._is_marked_watched(item))
+            ):
+                self.recommendation_seen_ids.add(item.id)
                 fresh.append(replace(item, payload={**item.payload, "recommendation": True}))
+        if not fresh:
+            # A new extraction may overlap the previous one. Advance through
+            # repeats, but don't keep polling if YouTube only returns repeats.
+            self._recommendations_stalled()
+            return GLib.SOURCE_REMOVE
+        self.recommendation_misses = 0
+        fresh = self.feed_preferences.rank(fresh)
         self.recommendation_items.extend(fresh)
-        self.recommendation_exhausted = exhausted
         if self.recommendation_shelf:
             self.recommendation_shelf.append_items(fresh)
+            self._sync_home_visibility()
         else:
             self.recommendation_shelf = RecommendationShelf(
                 MediaSection("Recommended · YouTube", fresh),
@@ -3947,7 +4244,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 avatar_resolver=self.youtube.channel_avatar,
                 on_download=self._download_item,
                 on_dismiss=self._dismiss_recommendation,
+                on_block_channel=self._block_feed_channel,
                 expand_cards=True,
+                show_dates=True,
                 on_mark_watched=self._mark_watched,
                 on_share=self._share_item,
                 on_preview=self._prebuffer_item,
@@ -3958,24 +4257,72 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
     def _recommendations_error(self, generation: int, error: Exception) -> bool:
         if generation == self.recommendation_generation:
+            self.recommendation_feed = None
             self.recommendation_loading = False
-            self.recommendation_spinner.stop()
-            self.recommendation_loading_row.set_visible(False)
-            self.recommendation_exhausted = True
-            toast = Adw.Toast(
-                title=f"Could not load recommendations: {error}", button_label="Retry"
-            )
-            toast.connect("button-clicked", lambda *_: self._refresh_home())
-            self.toast_overlay.add_toast(toast)
+            self._recommendations_stalled(error)
         return GLib.SOURCE_REMOVE
 
-    def _dismiss_recommendation(self, item: MediaItem) -> None:
-        self.recommendation_items = [
-            value for value in self.recommendation_items if value.id != item.id
-        ]
-        if self.recommendation_shelf:
-            self.recommendation_shelf.remove_item(item.id)
+    def _recommendations_stalled(self, error: Exception | None = None) -> None:
+        self.recommendation_misses += 1
+        if error is not None and (not self.recommendation_items or self.recommendation_misses > 1):
+            self.recommendation_issue = "Couldn’t load videos"
+            if "recommendations" not in self.hidden_home_sections:
+                message = f"Could not load recommendations: {error}"
+                self.toast_overlay.add_toast(Adw.Toast(title=message))
+        elif self.recommendation_misses >= MAX_EMPTY_RECOMMENDATION_PAGES:
+            self.recommendation_issue = "No new videos yet"
+        else:
             self._home_scroll_changed(self.home_scroller.get_vadjustment())
+        self._sync_home_visibility()
+
+    def _feed_limit(self) -> int:
+        return (36, 72, 108)[self.feed_preferences.options["batch"]]
+
+    def _save_feed(self) -> bool:
+        if self.feed_save_timer:
+            GLib.source_remove(self.feed_save_timer)
+            self.feed_save_timer = 0
+        if not self.clearing_all_data:
+            def saved(future):
+                if future.exception():
+                    GLib.idle_add(lambda: self.toast_overlay.add_toast(
+                        Adw.Toast(title="Couldn’t save recommendation preferences")
+                    ))
+
+            self.feed_preferences.save().add_done_callback(saved)
+        return GLib.SOURCE_REMOVE
+
+    def _prune_feed(self) -> None:
+        shelf = self.recommendation_shelf
+        if not shelf:
+            return
+        keep = [item for item in self.recommendation_items
+                if self.feed_preferences.allows(item, self._is_marked_watched(item))]
+        if len(keep) == len(self.recommendation_items):
+            return
+        self.recommendation_items = keep
+        shelf.items = keep.copy()
+        shelf.window_range = (-1, -1)
+        shelf.visible_range = (0, 0)
+        self._sync_home_visibility()
+        self._home_scroll_changed(self.home_scroller.get_vadjustment())
+
+    def _block_feed_channel(self, item: MediaItem) -> None:
+        key = channel(item)
+        if not key:
+            return
+        self.feed_preferences.blocked[key] = item.subtitle or key
+        self._save_feed()
+        self._prune_feed()
+        self.toast_overlay.add_toast(Adw.Toast(title="Channel hidden from recommendations"))
+
+    def _dismiss_recommendation(self, item: MediaItem) -> None:
+        self.feed_preferences.dismiss(item)
+        self._save_feed()
+        self._prune_feed()
+        if not self.feed_preferences.options["send_feedback"]:
+            self.toast_overlay.add_toast(Adw.Toast(title="Hidden from recommendations"))
+            return
         run_async(
             lambda: self.youtube.dismiss_recommendation(item.id),
             lambda _result: self.toast_overlay.add_toast(
@@ -4004,6 +4351,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
                     avatar_resolver=self.youtube.channel_avatar,
                     on_download=self._download_item,
                     expand_cards=True,
+                    show_dates=True,
                     on_mark_watched=self._mark_watched,
                     on_share=self._share_item,
                     on_preview=self._prebuffer_item,
@@ -4113,6 +4461,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
                         self._save_item,
                         self._watch_later,
                         expand_cards=True,
+                        show_dates=True,
                         on_mark_watched=self._mark_watched,
                         on_share=self._share_item,
                         on_preview=self._prebuffer_item,
@@ -4810,6 +5159,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self._clear_box(audio_box)
         preferred_index = -1
         if self.preferred_audio_language and audio_tracks:
+            from tubefin.mpv_player import MpvPlayer
+
             scores = [
                 MpvPlayer.language_match_score(
                     self.preferred_audio_language, track.label, track.language
@@ -5049,19 +5400,25 @@ class TubeFinWindow(Adw.ApplicationWindow):
             picture.set_visible(True)
         return GLib.SOURCE_REMOVE
 
-    def _show_playlist(self, playlist_id: str) -> None:
+    def _show_playlist(self, playlist_id: str, *, record: bool = True) -> None:
         playlist = next((value for value in self.playlists.list() if value.id == playlist_id), None)
         if not playlist:
             self._select_page("library")
             return
+        if (
+            record and self._visible_page_name() == "playlist"
+            and playlist.id != self.active_playlist_id
+        ):
+            self._remember_navigation()
         self.remote_playlist_active = False
+        self.remote_playlist_url = ""
         self.youtube_playlist_items = []
         self.active_playlist_id = playlist.id
         self.playlist_title.set_label(playlist.name)
         self.playlist_name_entry.set_text(playlist.name)
         self.playlist_play.set_sensitive(bool(playlist.items))
         self._render_playlist_items(playlist.items, playlist.id)
-        self._set_visible_page("playlist")
+        self._set_visible_page("playlist", record=record)
         self.mini_player.set_visible(bool(self.current_item or self.queue))
 
     def _render_playlist_items(
@@ -5083,12 +5440,10 @@ class TubeFinWindow(Adw.ApplicationWindow):
             picture = Gtk.Picture()
             picture.set_content_fit(Gtk.ContentFit.COVER)
             picture.set_can_shrink(True)
-            picture.add_css_class("playlist-item-picture")
-            picture_frame = Gtk.AspectFrame(ratio=16 / 9, obey_child=False)
-            picture_frame.set_size_request(270, 152)
-            picture_frame.set_halign(Gtk.Align.START)
-            picture_frame.set_valign(Gtk.Align.CENTER)
-            picture_frame.set_child(picture)
+            picture_frame = Gtk.Overlay(halign=Gtk.Align.START, valign=Gtk.Align.CENTER)
+            picture_frame.add_css_class("playlist-item-picture")
+            picture_frame.set_overflow(Gtk.Overflow.HIDDEN)
+            picture_frame.add_overlay(picture)
             if display_item.thumbnail_url:
                 self.thumbnails.load(
                     display_item.thumbnail_url,
@@ -5099,7 +5454,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             title = Gtk.Label(label=item.title, xalign=0, ellipsize=Pango.EllipsizeMode.END)
             title.add_css_class("heading")
             copy.append(title)
-            subtitle = Gtk.Label(label=item.subtitle, xalign=0)
+            subtitle = Gtk.Label(label=item.subtitle, xalign=0, ellipsize=Pango.EllipsizeMode.END)
             subtitle.add_css_class("dim-label")
             subtitle.add_css_class("caption")
             copy.append(subtitle)
@@ -5181,6 +5536,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
     def _delete_playlist(self, playlist_id: str) -> None:
         self.playlists.delete(playlist_id)
+        self._forget_navigation(lambda state: state.playlist_id == playlist_id)
         self._load_playlists()
 
     def _delete_active_playlist(self) -> None:
@@ -5188,7 +5544,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             return
         self._delete_playlist(self.active_playlist_id)
         self.active_playlist_id = ""
-        self._select_page("library")
+        self._select_page("library", record=False)
 
     def _remove_playlist_item(self, playlist_id: str, index: int) -> None:
         self.playlists.remove(playlist_id, index)
@@ -5262,7 +5618,12 @@ class TubeFinWindow(Adw.ApplicationWindow):
             return
         self._open_youtube_playlist(url)
 
-    def _open_youtube_playlist(self, url: str) -> None:
+    def _open_youtube_playlist(self, url: str, *, record: bool = True) -> None:
+        if record and self._visible_page_name() == "playlist" and url != self.remote_playlist_url:
+            self._remember_navigation()
+        self.playlist_request_id += 1
+        request_id = self.playlist_request_id
+        self.remote_playlist_url = url
         self.remote_playlist_active = True
         self.active_playlist_id = ""
         self.youtube_playlist_items = []
@@ -5276,28 +5637,31 @@ class TubeFinWindow(Adw.ApplicationWindow):
         loading.append(spinner)
         loading.append(Gtk.Label(label="Loading playlist…"))
         self.playlist_items.append(loading)
-        self._set_visible_page("playlist")
+        self._set_visible_page("playlist", record=record)
         run_async(
             lambda: self.youtube.playlist(url, page_size=100),
-            self._youtube_playlist_loaded,
-            self._youtube_playlist_error,
+            lambda result: self._youtube_playlist_loaded(result, request_id),
+            lambda error: self._youtube_playlist_error(error, request_id),
         )
 
-    def _youtube_playlist_loaded(self, result: tuple[str, list[MediaItem], str | None]) -> bool:
+    def _youtube_playlist_loaded(
+        self, result: tuple[str, list[MediaItem], str | None], request_id: int
+    ) -> bool:
         title, items, _cursor = result
-        if not self.remote_playlist_active:
+        if not self.remote_playlist_active or request_id != self.playlist_request_id:
             return GLib.SOURCE_REMOVE
         self.youtube_playlist_items = list(items)
         self.playlist_title.set_label(title)
-        self.window_title.set_subtitle(title)
+        if self._visible_page_name() == "playlist":
+            self.window_title.set_subtitle(title)
         self.playlist_play.set_sensitive(bool(items))
         self._render_playlist_items(items)
         if not items:
             self.playlist_items.append(Gtk.Label(label="This playlist has no playable videos."))
         return GLib.SOURCE_REMOVE
 
-    def _youtube_playlist_error(self, error: Exception) -> bool:
-        if not self.remote_playlist_active:
+    def _youtube_playlist_error(self, error: Exception, request_id: int) -> bool:
+        if not self.remote_playlist_active or request_id != self.playlist_request_id:
             return GLib.SOURCE_REMOVE
         self.playlist_title.set_label("YouTube playlist")
         self._clear_box(self.playlist_items)
@@ -5337,13 +5701,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self._refresh_accounts()
         self._sync_online_subscriptions()
         self.home_signed_out.set_visible(False)
-        run_async(
-            lambda: self._account_feed_items("history"),
-            lambda items: self._append_home_section(
-                "Subscription Activity · Provided by YouTube", items
-            ),
-            lambda _error: None,
-        )
+        if "youtube_activity" not in self.hidden_home_sections:
+            self._populate_home_sections({"youtube_activity"})
+        self._sync_home_visibility()
         if hasattr(self, "youtube_settings_status"):
             self.youtube_settings_status.set_subtitle(self._youtube_connection_status())
         if hasattr(self, "comment_composer"):
@@ -5496,6 +5856,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
                     {
                         "id": video_id,
                         "title": snippet.get("title"),
+                        "upload_date": snippet.get("publishedAt"),
                         "channel": snippet.get("channelTitle"),
                         "channel_id": snippet.get("channelId"),
                         "thumbnails": list((snippet.get("thumbnails") or {}).values()),
@@ -5608,67 +5969,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.youtube_playlist_url.set_text(f"https://www.youtube.com/playlist?list={playlist_id}")
         self._browse_youtube_playlist()
 
-    def _load_jellyfin_home(self) -> None:
-        if not self.jellyfin.session or self._synctube_active():
-            return
-        self.jellyfin_history.clear()
-        self.jellyfin_parent_id = ""
-        self.jellyfin_back.set_sensitive(True)
-        self.jellyfin_search.set_text("")
-
-        self._load_jellyfin_current()
-
-    def _load_jellyfin_current(self) -> None:
-        if not self.jellyfin.session or self._synctube_active():
-            return
-        cache_key = (
-            f"jellyfin:{self.jellyfin.session.user_id}:parent:"
-            f"{self.jellyfin_parent_id or 'root'}"
-        )
-        if cached := self._browse_cache_get(cache_key):
-            self._jellyfin_results(cached)
-            return
-        self.jellyfin_grid.set_loading("Loading your library…")
-        operation = (
-            self.jellyfin.get_libraries
-            if not self.jellyfin_parent_id
-            else lambda: self.jellyfin.get_items(self.jellyfin_parent_id)
-        )
-
-        run_async(
-            operation,
-            lambda items: self._jellyfin_results(items, cache_key),
-            lambda error: self._grid_error(self.jellyfin_grid, error),
-        )
-
-    def _jellyfin_search_requested(self, entry: Gtk.SearchEntry) -> None:
-        if self._synctube_active() or not self.jellyfin.session:
-            return
-        query = entry.get_text().strip()
-        if not query:
-            self._load_jellyfin_current()
-            return
-        cache_key = (
-            f"jellyfin:{self.jellyfin.session.user_id}:search:"
-            f"{self.jellyfin_parent_id}:{query.casefold()}"
-        )
-        if cached := self._browse_cache_get(cache_key):
-            self._jellyfin_results(cached)
-            return
-        self.jellyfin_grid.set_loading(f"Searching for “{query}”…")
-        run_async(
-            lambda: self.jellyfin.get_items(self.jellyfin_parent_id, query),
-            lambda items: self._jellyfin_results(items, cache_key),
-            lambda error: self._grid_error(self.jellyfin_grid, error),
-        )
-
-    def _jellyfin_results(
-        self, items: list[MediaItem], cache_key: str = ""
-    ) -> bool:
+    def _jellyfin_results(self, items: list[MediaItem]) -> bool:
         if self._synctube_active():
             return GLib.SOURCE_REMOVE
-        if cache_key:
-            self._browse_cache_put(cache_key, items)
         self.browse_channel_alphabet_scroller.set_visible(False)
         self.jellyfin_loaded = True
         if items:
@@ -5704,27 +6007,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self._show_details(item)
             return
         if item.source == "jellyfin" and not item.playable:
-            self.jellyfin_grid.set_loading(f"Opening {item.title}…")
-            self.jellyfin_history.append(
-                (self.jellyfin_parent_id, self.browse_category_title.get_label())
-            )
-            self.jellyfin_parent_id = item.id
-            self.browse_category_title.set_label(item.title)
-            self.jellyfin_back.set_label("Back")
-            self.jellyfin_back.set_sensitive(True)
-            self.jellyfin_search.set_text("")
-            assert self.jellyfin.session
-            cache_key = (
-                f"jellyfin:{self.jellyfin.session.user_id}:parent:{item.id}"
-            )
-            if cached := self._browse_cache_get(cache_key):
-                self._jellyfin_results(cached)
-                return
-            run_async(
-                lambda: self.jellyfin.get_items(item.id),
-                lambda items: self._jellyfin_results(items, cache_key),
-                lambda error: self._grid_error(self.jellyfin_grid, error),
-            )
+            category = self.browse_mode if self.browse_mode in {"movies", "shows"} else "movies"
+            self._visit_browse_location(BrowseLocation(category, parent_id=item.id))
             return
 
         if item.source == "offline":
@@ -5737,10 +6021,11 @@ class TubeFinWindow(Adw.ApplicationWindow):
         else:
             self._show_details(item)
 
-    def _show_details(self, item: MediaItem) -> None:
+    def _show_details(self, item: MediaItem, *, record: bool = True) -> None:
         if item.source == "jellyfin" and self._synctube_active():
             return
         is_series = item.source == "jellyfin" and item.kind == "Series"
+        self._set_visible_page("details", record=record, changed=item != self.detail_item)
         self.detail_item = item
         if item.playable and not is_series:
             self._prebuffer_item(item)
@@ -5780,7 +6065,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 item.thumbnail_url,
                 lambda path: self._set_details_picture(item_id, path),
             )
-        self._set_visible_page("details")
         self.window_title.set_title(item.title)
         self.window_title.set_subtitle(f"{item.source.capitalize()} details")
         self.mini_player.set_visible(bool(self.current_item or self.queue))
@@ -6013,15 +6297,18 @@ class TubeFinWindow(Adw.ApplicationWindow):
         for tab, button in self.channel_filter_buttons.items():
             button.set_visible(tab == "videos" or tab not in empty)
 
-    def _load_channel(self, page: int) -> None:
+    def _load_channel(self, page: int, *, record: bool = True, tab: str = "videos") -> None:
         # Only pagination (page > 1) respects an in-flight load. A page-1 load
         # (e.g. a tab switch) supersedes any request already running so a stale
         # response can't land in the newly selected tab.
         if not self.channel_url or (page > 1 and self.channel_loading):
             return
-        if page == 1 and self.channel_url != self.channel_open_url:
+        channel_changed = self.channel_url != self.channel_open_url
+        if page == 1:
+            self._set_visible_page("channel", record=record, changed=channel_changed)
+        if page == 1 and channel_changed:
             self.channel_open_url = self.channel_url
-            self._set_channel_tab("videos")
+            self._set_channel_tab(tab)
             self._reset_channel_tab_visibility()
         self.channel_request_id += 1
         request_id = self.channel_request_id
@@ -6029,7 +6316,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if page == 1 and (cached := self.channel_cache.get(cache_key)):
             created, channel = cached
             if time.monotonic() - created <= 10 * 60:
-                self._set_visible_page("channel")
                 self._channel_loaded(channel, 1, request_id, cache_result=False)
                 return
             self.channel_cache.pop(cache_key, None)
@@ -6040,10 +6326,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         else:
             self.channel_more_spinner.set_visible(True)
             self.channel_more_spinner.start()
-        self._set_visible_page("channel")
-        tab = self.channel_tab
+        url, tab = cache_key
         run_async(
-            lambda: self.youtube.channel(self.channel_url, page=page, tab=tab),
+            lambda: self.youtube.channel(url, page=page, tab=tab),
             lambda channel: self._channel_loaded(channel, page, request_id),
             lambda error: self._channel_error(error, page, request_id),
         )
@@ -6095,8 +6380,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.channel_grid.set_items(channel.videos)
         else:
             self.channel_grid.append_items(channel.videos)
-        self.window_title.set_title(channel.title)
-        self.window_title.set_subtitle("YouTube channel")
+        if self._visible_page_name() == "channel":
+            self.window_title.set_title(channel.title)
+            self.window_title.set_subtitle("YouTube channel")
         return GLib.SOURCE_REMOVE
 
     @staticmethod
@@ -7445,8 +7731,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
         # Update this before resolving. Navigation must never consult the item
         # from the stream we just retired while a new selection is loading.
         self.current_item = item
-        self.playback_started_at = time.monotonic()
-        self.queue_advance_item_id = ""
         self.pending_sync_state = None
         self.resume_position_offer = self.history.resume_position(item)
         self.resume_item_id = item.id if self.resume_position_offer else ""
@@ -7532,7 +7816,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
             description, published_date, _chapters = cached_details
             self._set_player_description(item, description, published_date)
         if reveal_player:
-            self.player_navigation_guard_until = time.monotonic() + 0.75
             self._set_visible_page("player")
             self.window_title.set_title("Now Playing")
             self.window_title.set_subtitle(item.source.capitalize())
@@ -7938,6 +8221,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         description = description or str(
             item.payload.get("description") or item.payload.get("Overview") or ""
         )
+        if published_date and item.source == "youtube":
+            # Keep the resolved date for the next Continue Watching tile.
+            item.payload["upload_date"] = published_date
         published_date = published_date or str(
             item.payload.get("upload_date")
             or item.payload.get("PremiereDate")
@@ -8253,8 +8539,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
             "mpv_load",
             stream_label=default_label,
         )
-        self.playback_started_at = time.monotonic()
-        self.queue_advance_item_id = ""
         self.mini_title.set_label(item.title)
         self.mini_subtitle.set_label(item.subtitle or item.source.capitalize())
         if self.mpv_player:
@@ -8460,17 +8744,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.sponsor_undo_position = 0.0
         self.sponsor_undo_item_id = ""
 
-    def _jellyfin_go_back(self) -> None:
-        if not self.jellyfin_history:
-            return
-        parent_id, title = self.jellyfin_history.pop()
-        self.jellyfin_parent_id = parent_id
-        self.browse_category_title.set_label(title)
-        self.jellyfin_back.set_label("Back" if self.jellyfin_history else "Browse")
-        self.jellyfin_back.set_sensitive(True)
-        self.jellyfin_search.set_text("")
-        self._load_jellyfin_current()
-
     def _mpv_error(self, message: str) -> None:
         if self._retry_failed_fast_path(message):
             return
@@ -8665,7 +8938,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         window.connect("close-request", lambda *_: self._playlist_picker_closed())
         window.present()
 
-    def _share_item(self, item: MediaItem) -> None:
+    def _share_url(self, item: MediaItem, *, at_seconds: int | None = None) -> str:
         source = str(item.payload.get("original_source") or item.source)
         if source == "youtube" or item.source.startswith("youtube"):
             url = str(
@@ -8673,6 +8946,14 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 or item.payload.get("source_url")
                 or f"https://www.youtube.com/watch?v={item.id}"
             )
+            if at_seconds is not None:
+                parts = urlsplit(url)
+                query = [
+                    (key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+                    if key not in {"t", "start", "time_continue"}
+                ]
+                query.append(("t", f"{max(0, at_seconds)}s"))
+                url = urlunsplit(parts._replace(query=urlencode(query), fragment=""))
         elif source == "jellyfin" and self.jellyfin.session:
             url = (
                 f"{self.jellyfin.session.server_url.rstrip('/')}/web/"
@@ -8681,6 +8962,10 @@ class TubeFinWindow(Adw.ApplicationWindow):
         else:
             metadata = item.payload.get("download_metadata") or {}
             url = str(metadata.get("source_url") or item.payload.get("source_url") or "")
+        return url if url.startswith(("https://", "http://")) else ""
+
+    def _share_item(self, item: MediaItem, *, at_seconds: int | None = None) -> None:
+        url = self._share_url(item, at_seconds=at_seconds)
         display = Gdk.Display.get_default()
         if not url or not display:
             self.toast_overlay.add_toast(
@@ -8746,6 +9031,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         duration = float(canonical.duration_seconds or 1)
         self.history.record(canonical, duration, duration)
         self.locally_marked_watched.add((canonical.source, canonical.id))
+        if self.feed_preferences.watch(canonical, True):
+            self._save_feed()
         self.recommendation_items = [
             value for value in self.recommendation_items if value.id != canonical.id
         ]
@@ -8755,6 +9042,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             if isinstance(child, SectionShelf):
                 child.remove_item(canonical.id)
             child = following
+        self._sync_home_visibility()
         if self._visible_page_name() == "library":
             self._load_library()
         elif self._visible_page_name() == "history":
@@ -8785,6 +9073,17 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 ),
             )
 
+    def _feed_progress(self, item: MediaItem, finished: bool) -> None:
+        if self.feed_preferences.watch(self._history_item(item), finished):
+            self._save_feed()
+            self._prune_feed()
+
+    def _playback_ended(self) -> None:
+        self.skipped_sponsor_segments.clear()
+        if self.current_item:
+            self._feed_progress(self.current_item, True)
+        self._play_next_queued()
+
     def _play_next_queued(self, reveal_player: bool | None = None) -> None:
         if not self.queue:
             return
@@ -8795,7 +9094,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
             if self.loop_mode == "queue":
                 next_index = 0
             else:
-                self._clear_queue()
                 return
         self.queue_index = next_index
         item = self.queue[self.queue_index]
@@ -8824,7 +9122,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
     def _mini_play_pause(self) -> None:
         if self.current_item and self.mpv_player:
-            self.mpv_player.set_paused(not self.last_playback_paused)
+            self.mpv_player.toggle_pause()
             return
         if self.queue:
             self._play_queued(max(0, self.queue_index))
@@ -8845,7 +9143,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 self.queue_index -= 1
             elif index == self.queue_index:
                 self.queue_index = -1
-            self._refresh_queue()
+            self._refresh_after_queue_input()
 
     def _move_queued(self, old: int, new: int) -> None:
         if not (0 <= old < len(self.queue) and 0 <= new < len(self.queue)):
@@ -8858,7 +9156,12 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.queue_index -= 1
         elif new <= self.queue_index < old:
             self.queue_index += 1
-        self._refresh_queue()
+        self._refresh_after_queue_input()
+
+    def _refresh_after_queue_input(self) -> None:
+        # Splicing the model inside a drop or click destroys the row handling
+        # that event. Let GTK finish the gesture before recycling its widgets.
+        GLib.idle_add(self._refresh_queue, priority=GLib.PRIORITY_HIGH_IDLE)
 
     def _build_loop_button(self) -> Gtk.MenuButton:
         menu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -8939,92 +9242,106 @@ class TubeFinWindow(Adw.ApplicationWindow):
             return
         self.browse_search_results = False
         self.global_search.set_text("")
-        self.navigation_history = [
-            state
-            for state in self.navigation_history
-            if not (
-                state.get("page") == "browse-category"
-                and state.get("browse_search_results")
-            )
-        ]
+        self._forget_navigation(lambda state: bool(state.browse and state.browse.query))
 
     def _refresh_queue(self) -> None:
         if not hasattr(self, "queue_list"):
             return
-        # Rebuilding the queue list forces a layout pass that can make the
-        # navigation sidebar re-emit its selected row. Arm the guard so that
-        # stray emission cannot collapse the player or navigate away.
-        self.player_navigation_guard_until = time.monotonic() + 0.75
-        child = self.queue_list.get_first_child()
-        while child:
-            following = child.get_next_sibling()
-            self.queue_list.remove(child)
-            child = following
-        if not self.queue:
-            empty = Gtk.Label(label="Queue is empty")
-            empty.add_css_class("dim-label")
-            empty.set_margin_top(12)
-            self.queue_list.append(empty)
+        # Replay and auto-advance must not rebuild thousands of GTK rows.
+        titles = [item.title for item in self.queue]
+        if titles != self.queue_titles:
+            self.queue_model.splice(0, self.queue_model.get_n_items(), titles)
+            self.queue_titles = titles
         else:
-            for index, item in enumerate(self.queue):
-                self.queue_list.append(self._make_queue_row(index, item))
+            # Keep keyboard focus and the user's place in a long queue.
+            for list_item, row in self.queue_rows.items():
+                self._highlight_queue_row(list_item, row)
+        self.queue_empty.set_visible(not self.queue)
         self.queue_button.set_tooltip_text(f"Queue ({len(self.queue)})")
         if hasattr(self, "queue_clear_button"):
             self.queue_clear_button.set_sensitive(bool(self.queue))
         self._update_transport_buttons()
 
-    def _make_queue_row(self, index: int, item: MediaItem) -> Gtk.ListBoxRow:
-        row = Gtk.ListBoxRow()
+    def _queue_row_setup(
+        self, _factory: Gtk.SignalListItemFactory, list_item: Gtk.ListItem
+    ) -> None:
+        list_item.set_activatable(False)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         row.add_css_class("queue-row")
-        row.set_cursor_from_name("grab")
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        play = Gtk.Button(label=item.title, hexpand=True)
+        grip = Gtk.Image(
+            icon_name="list-drag-handle-symbolic", width_request=34,
+            tooltip_text="Drag to reorder",
+        )
+        grip.add_css_class("dim-label")
+        grip.set_cursor_from_name("grab")
+        row.append(grip)
+        play = Gtk.Button(hexpand=True)
         play.add_css_class("flat")
-        play.set_halign(Gtk.Align.FILL)
-        label = play.get_child()
-        if isinstance(label, Gtk.Label):
-            label.set_xalign(0)
-            label.set_ellipsize(Pango.EllipsizeMode.END)
-        if index == self.queue_index:
-            play.add_css_class("suggested-action")
-        play.connect(
-            "clicked", lambda _button, position=index: self._play_queued(position)
+        play.add_css_class("queue-play")
+        play.set_child(
+            Gtk.Label(
+                xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                lines=2, ellipsize=Pango.EllipsizeMode.END, max_width_chars=1,
+            )
         )
-        box.append(play)
-        remove = Gtk.Button(icon_name="edit-delete-symbolic", tooltip_text="Remove")
+        play.connect("clicked", lambda *_: self._play_queued(list_item.get_position()))
+        row.append(play)
+        remove = Gtk.Button(icon_name="edit-delete-symbolic", tooltip_text="Remove from queue")
         remove.add_css_class("flat")
+        remove.add_css_class("queue-remove")
         remove.set_valign(Gtk.Align.CENTER)
-        remove.connect(
-            "clicked", lambda _button, position=index: self._remove_queued(position)
-        )
-        box.append(remove)
-        row.set_child(box)
+        remove.connect("clicked", lambda *_: self._remove_queued(list_item.get_position()))
+        row.append(remove)
+        list_item.set_child(row)
         drag_source = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
-        drag_source.connect("prepare", self._prepare_queue_drag, index)
-        drag_source.connect("drag-begin", self._queue_drag_begin, row)
+        drag_source.connect("prepare", self._prepare_queue_drag, list_item)
+        drag_source.connect("drag-begin", self._queue_drag_begin)
         drag_source.connect("drag-end", self._queue_drag_end)
         drag_source.connect("drag-cancel", self._queue_drag_cancel)
         row.add_controller(drag_source)
         drop_target = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
         drop_target.set_preload(True)
-        drop_target.connect("drop", self._drop_queue_item, index)
+        drop_target.connect("drop", self._drop_queue_item, list_item)
         row.add_controller(drop_target)
-        return row
+
+    def _queue_row_bind(
+        self, _factory: Gtk.SignalListItemFactory, list_item: Gtk.ListItem
+    ) -> None:
+        row = list_item.get_child()
+        play = row.get_first_child().get_next_sibling()
+        title = list_item.get_item().get_string()
+        play.get_child().set_text(title)
+        play.set_tooltip_text(title)
+        play.update_property([Gtk.AccessibleProperty.LABEL], [f"Play {title}"])
+        row.get_last_child().update_property(
+            [Gtk.AccessibleProperty.LABEL], [f"Remove {title} from queue"]
+        )
+        self.queue_rows[list_item] = row
+        self._highlight_queue_row(list_item, row)
+
+    def _queue_row_unbind(
+        self, _factory: Gtk.SignalListItemFactory, list_item: Gtk.ListItem
+    ) -> None:
+        self.queue_rows.pop(list_item, None)
+
+    def _highlight_queue_row(self, list_item: Gtk.ListItem, row: Gtk.Box) -> None:
+        if list_item.get_position() == self.queue_index:
+            row.add_css_class("current")
+        else:
+            row.remove_css_class("current")
 
     @staticmethod
     def _prepare_queue_drag(
-        _source: Gtk.DragSource, _x: float, _y: float, index: int
+        source: Gtk.DragSource, x: float, y: float, list_item: Gtk.ListItem
     ) -> Gdk.ContentProvider:
+        source.set_icon(Gtk.WidgetPaintable.new(list_item.get_child()), round(x), round(y))
         value = GObject.Value()
         value.init(GObject.TYPE_STRING)
-        value.set_string(str(index))
+        value.set_string(str(list_item.get_position()))
         return Gdk.ContentProvider.new_for_value(value)
 
-    def _queue_drag_begin(
-        self, source: Gtk.DragSource, _drag: Gdk.Drag, row: Gtk.ListBoxRow
-    ) -> None:
-        paintable = Gtk.WidgetPaintable.new(row)
-        source.set_icon(paintable, 0, 0)
+    def _queue_drag_begin(self, _source: Gtk.DragSource, drag: Gdk.Drag) -> None:
+        Gtk.DragIcon.get_for_drag(drag).add_css_class("queue-drag-icon")
         if self.mpv_player:
             self.mpv_player.swipe_suppressed = True
 
@@ -9047,15 +9364,17 @@ class TubeFinWindow(Adw.ApplicationWindow):
         value: str,
         _x: float,
         _y: float,
-        index: int,
+        list_item: Gtk.ListItem,
     ) -> bool:
+        index = list_item.get_position()
         try:
             old = int(value)
         except (TypeError, ValueError):
             return False
-        if old == index or not (0 <= old < len(self.queue)):
+        if not (0 <= old < len(self.queue) and 0 <= index < len(self.queue)):
             return False
-        self._move_queued(old, index)
+        if old != index:
+            self._move_queued(old, index)
         return True
 
     def _drop_queue_at_end(
@@ -9085,6 +9404,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
             )
         )
         if self.mpv_player:
+            self.mpv_player.set_replay_queue(
+                (lambda: self._play_queued(0)) if multiple and self.queue_index >= 0 else None
+            )
             fullscreen = self.mpv_player.fullscreen_mode
             self.mpv_player.previous_button.set_visible(fullscreen or has_previous)
             self.mpv_player.previous_button.set_sensitive(has_previous)
@@ -9129,31 +9451,34 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if not self.mpv_player or self.mpv_player.fullscreen_mode:
             return
         self._set_player_controls_sticky(
-            adjustment.get_value() >= max(1, self.player_playback_row.get_height()) - 1
+            adjustment.get_value() >= max(1, self.player_video_frame.get_height())
         )
 
     def _set_player_controls_sticky(self, sticky: bool) -> None:
         if not self.mpv_player:
             return
         controls = self.mpv_player.controls
+        fullscreen = self.mpv_player.fullscreen_mode
+        sticky = sticky and not fullscreen
         destination = (
-            self.mpv_player.playback_overlay
-            if self.mpv_player.fullscreen_mode
+            self.mpv_player.playback_overlay if fullscreen
             else self.player_controls_host if sticky else self.player_playback_row
         )
         if controls.get_parent() != destination:
+            self.player_video_frame.set_vexpand(fullscreen)
+            self.player_controls_placeholder.set_visible(sticky)
             parent = controls.get_parent()
             if isinstance(parent, Gtk.Overlay):
                 parent.remove_overlay(controls)
             elif isinstance(parent, Gtk.Box):
                 parent.remove(controls)
-            if destination == self.player_controls_host:
-                controls.set_valign(Gtk.Align.FILL)
-                self.player_controls_host.append(controls)
-            else:
+            if fullscreen:
                 controls.set_valign(Gtk.Align.END)
                 destination.add_overlay(controls)
                 destination.set_measure_overlay(controls, False)
+            else:
+                controls.set_valign(Gtk.Align.FILL)
+                destination.append(controls)
         self.player_controls_host.set_visible(sticky)
 
     def _player_is_fullscreen(self) -> bool:
@@ -9258,17 +9583,15 @@ class TubeFinWindow(Adw.ApplicationWindow):
     ) -> None:
         if not revealer.get_reveal_child() or not revealer.get_child_revealed():
             return
-        # Relayout can reselect the row which held focus before the player was
-        # expanded. Keep navigation events blocked through the reveal, then
-        # clear any stale selection once the overlay is fully in place.
+        # Clear any stale selection once the overlay is fully in place.
         self.navigation.unselect_all()
-        self.syncing_navigation = False
 
     def _leave_player(self) -> None:
         if not self._go_back():
             self._select_page("browse", record=False)
 
     def _stop_playback(self) -> None:
+        self._forget_navigation(lambda state: state.page == "player")
         self._cancel_pending_playback_load_trace(self.playback_request)
         self.playback_request += 1
         self._detach_playback()
@@ -9285,6 +9608,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.mini_player.set_visible(False)
 
     def _close_mini_player(self) -> None:
+        self._forget_navigation(lambda state: state.page == "player")
         self._cancel_pending_playback_load_trace(self.playback_request)
         self.playback_request += 1
         self._detach_playback()
@@ -9298,6 +9622,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self._clear_queued_search_results()
 
     def _detach_playback(self) -> None:
+        self.video_menu.popdown()
+        self.player_collapse.cancel()
         if self.current_item and self.current_item.source == "jellyfin":
             self._report_jellyfin_playback(
                 self.current_item,
@@ -9339,6 +9665,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
     def _close_player(self, *_args: object) -> bool:
         self._cancel_home_reload()
+        if self.feed_save_timer:
+            self._save_feed()
+        self.recommendation_generation += 1
         if self.recommendation_feed:
             self.recommendation_feed.cancel()
         self.mpris.close()
@@ -9366,26 +9695,51 @@ class TubeFinWindow(Adw.ApplicationWindow):
         ).start()
         return False
 
-    def _capture_navigation_state(self) -> dict[str, Any] | None:
+    def _capture_navigation_state(self) -> NavigationState | None:
         page = self._visible_page_name()
-        if not page:
+        if not page or (page == "player" and not self.current_item):
             return None
-        return {
-            "page": page,
-            "active_navigation": self.active_navigation,
-            "title": self.window_title.get_title(),
-            "subtitle": self.window_title.get_subtitle(),
-            "browse_mode": self.browse_mode,
-            "browse_search_results": self.browse_search_results,
-            "search_placeholder": self.global_search.get_placeholder_text() or "Search",
-        }
+        browse = self.browse_location if page == "browse-category" else None
+        return NavigationState(
+            page=page,
+            active_navigation=self.active_navigation,
+            title=self.window_title.get_title(),
+            subtitle=self.window_title.get_subtitle(),
+            search_placeholder=self.global_search.get_placeholder_text() or "Search",
+            # The entry can already contain the user's *next* search.
+            search_text=browse.query if browse else self.global_search.get_text(),
+            browse=browse,
+            detail=self.detail_item if page == "details" else None,
+            channel_url=self.channel_open_url if page == "channel" else "",
+            channel_tab=self.channel_tab if page == "channel" else "",
+            playlist_id=self.active_playlist_id if page == "playlist" else "",
+            playlist_url=self.remote_playlist_url if page == "playlist" else "",
+        )
 
-    def _set_visible_page(self, name: str, *, record: bool = True) -> None:
+    def _remember_navigation(self) -> None:
+        if state := self._capture_navigation_state():
+            self.navigation_history.append(state)
+        self.navigation_forward.clear()
+
+    def _forget_navigation(self, discard: Callable[[NavigationState], bool]) -> None:
+        for stack in (self.navigation_history, self.navigation_forward):
+            stack[:] = [state for state in stack if not discard(state)]
+
+    def _set_visible_page(
+        self, name: str, *, record: bool = True, changed: bool = False
+    ) -> None:
         current = self._visible_page_name()
-        if record and current and current != name:
-            state = self._capture_navigation_state()
-            if state:
-                self.navigation_history.append(state)
+        if record and current and (current != name or changed):
+            self._remember_navigation()
+        collapsing = False
+        if name == "player":
+            self.player_collapse.cancel()
+        elif current == "player":
+            self.video_menu.popdown()
+            if self.current_item:
+                collapsing = self.player_collapse.play()
+            if self._player_is_fullscreen():
+                self._toggle_fullscreen()
         self.expected_page = name
         player = name == "player"
         self.player_page_active = player
@@ -9405,10 +9759,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if name not in {"home", "browse", "library", "requests"}:
             self.active_navigation = name
             if current != name:
-                self.syncing_navigation = True
                 self.navigation.unselect_all()
-                if not player:
-                    self.syncing_navigation = False
         self.context_back.set_visible(
             context
             and (bool(self.navigation_history) or name == "browse-category")
@@ -9455,12 +9806,10 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 control.set_visible(playlist and not self.remote_playlist_active)
         if hasattr(self, "player_comments_panel"):
             self._update_player_sidebar_layout()
-        if player:
-            self.header.set_title_widget(self.player_heading)
-        elif (context and name not in {"browse-category", "playlist"}) or name == "requests":
-            self.header.set_title_widget(self.window_title)
-        else:
-            self.header.set_title_widget(self.global_search_clamp)
+        self._update_header_layout()
+        self.player_revealer.set_transition_type(
+            Gtk.RevealerTransitionType.NONE if collapsing else Gtk.RevealerTransitionType.SLIDE_UP
+        )
         self.player_revealer.set_reveal_child(player)
         self.player_revealer.set_can_target(player)
         if player and self.player_revealer.get_child_revealed():
@@ -9471,35 +9820,153 @@ class TubeFinWindow(Adw.ApplicationWindow):
             name != "player" and bool(self.current_item or self.queue)
         )
 
+    def _navigation_layout_changed(self, *_args: object) -> None:
+        if self.split_view.get_collapsed():
+            self.content_page.add_css_class("narrow")
+        else:
+            self.content_page.remove_css_class("narrow")
+        self._update_sidebar_button()
+
+    def _header_mode_changed(self, *_args: object) -> None:
+        entry = self.global_search
+        selection = None
+        if self.search_header.get_visible() or (entry.get_focus_child() and entry.get_text()):
+            selection = (entry.get_delegate().props.selection_bound, entry.get_position())
+        self._update_header_layout()
+        if selection is not None:
+            self._show_search()
+            # Adwaita moves focus when it remaps the window after a breakpoint.
+            # Restore it on the next frame without selecting the whole query.
+            entry.add_tick_callback(self._restore_search_focus, selection)
+
+    @staticmethod
+    def _restore_search_focus(
+        entry: Gtk.SearchEntry, _clock: Gdk.FrameClock, selection: tuple[int, int]
+    ) -> bool:
+        if not entry.is_visible() or entry.get_root() is None:
+            return GLib.SOURCE_REMOVE
+        if not entry.get_mapped():
+            return GLib.SOURCE_CONTINUE
+        entry.grab_focus()
+        entry.select_region(*selection)
+        return GLib.SOURCE_REMOVE
+
+    def _update_sidebar_button(self) -> None:
+        self.sidebar_button.set_visible(
+            self.split_view.get_collapsed()
+            and self.expected_page != "player"
+            and not self.context_back.get_visible()
+        )
+
+    def _update_header_layout(self) -> None:
+        page = self.expected_page
+        self._update_sidebar_button()
+        search = page not in {"player", "details", "channel", "history", "requests"}
+        compact = search and not self.header.get_show_title()
+        self.search_button.set_visible(compact)
+        self.search_header.set_visible(False)
+        self.header.set_visible(True)
+        if not compact:
+            self.search_header.set_title_widget(None)
+        if page == "player":
+            self.header.set_title_widget(self.player_heading)
+        elif search and not compact:
+            self.header.set_title_widget(self.global_search_clamp)
+        else:
+            self.header.set_title_widget(self.window_title)
+        if compact:
+            self.search_header.set_title_widget(self.global_search_clamp)
+
+    def _show_search(self) -> None:
+        if self.search_button.get_visible():
+            self._close_navigation()
+            self.header.set_visible(False)
+            self.search_header.set_visible(True)
+
+    def _focus_search(self, *_args: object) -> None:
+        self._show_search()
+        self.global_search.grab_focus()
+
+    def _close_search(self, *_args: object) -> None:
+        self.search_header.set_visible(False)
+        self.header.set_visible(True)
+        self.search_button.grab_focus()
+
     def _visible_page_name(self) -> str | None:
         if hasattr(self, "player_revealer") and self.player_revealer.get_reveal_child():
             return "player"
         return self.pages.get_visible_child_name()
 
     def _go_back(self) -> bool:
-        if not self.navigation_history:
+        return self._traverse_navigation(self.navigation_history, self.navigation_forward)
+
+    def _go_forward(self) -> bool:
+        return self._traverse_navigation(self.navigation_forward, self.navigation_history)
+
+    def _traverse_navigation(
+        self, source: list[NavigationState], destination: list[NavigationState]
+    ) -> bool:
+        # A watch party can make previously visited sources unavailable.
+        while source and not self._navigation_allowed(source[-1]):
+            source.pop()
+        if not source:
             return False
-        state = self.navigation_history.pop()
-        page = str(state["page"])
-        self.active_navigation = str(state["active_navigation"])
-        self.browse_mode = str(state["browse_mode"])
-        self.browse_search_results = bool(state["browse_search_results"])
-        self.browse_category_heading.set_visible(not self.browse_search_results)
-        self.global_search.set_placeholder_text(str(state["search_placeholder"]))
-        self.window_title.set_title(str(state["title"]))
-        self.window_title.set_subtitle(str(state["subtitle"]))
-        self._select_navigation_row(self.active_navigation)
-        self._set_visible_page(page, record=False)
+        state = source.pop()
+        if current := self._capture_navigation_state():
+            destination.append(current)
+        self._close_navigation()
+        self.active_navigation = state.active_navigation
+        self._select_navigation_row(state.active_navigation)
+        self.global_search.set_placeholder_text(state.search_placeholder)
+        if self.global_search.get_text() != state.search_text:
+            self.global_search.set_text(state.search_text)
+        self.window_title.set_title(state.title)
+        self.window_title.set_subtitle(state.subtitle)
+
+        # Reuse the current widgets (including scroll and playback position)
+        # unless a subsequent visit replaced the content of this page.
+        if state.detail and state.detail != self.detail_item:
+            self._show_details(state.detail, record=False)
+        elif state.channel_url and state.channel_url != self.channel_open_url:
+            self.channel_url = state.channel_url
+            self._load_channel(1, record=False, tab=state.channel_tab)
+        elif state.playlist_id and state.playlist_id != self.active_playlist_id:
+            self._show_playlist(state.playlist_id, record=False)
+        elif state.playlist_url and state.playlist_url != self.remote_playlist_url:
+            self._open_youtube_playlist(state.playlist_url, record=False)
+        else:
+            self._set_visible_page(state.page, record=False)
+            if state.browse:
+                self.browse_mode = state.browse.category
+                self.browse_search_results = bool(state.browse.query)
+                if state.browse != self.browse_location:
+                    self._load_browse_location(state.browse)
+        return True
+
+    def _navigation_allowed(self, state: NavigationState) -> bool:
+        if state.browse:
+            return self._browse_allowed(state.browse)
+        if state.detail:
+            if state.detail.source == "jellyfin":
+                return not self._synctube_active()
+            if state.detail.source.startswith("youtube"):
+                return not self._jellyfin_syncplay_active()
+        if state.page in {"channel", "playlist"}:
+            return not self._jellyfin_syncplay_active()
         return True
 
     def _context_back_requested(self) -> None:
-        if (
-            self._visible_page_name() == "browse-category"
-            and not self.browse_search_results
-        ):
-            self._browse_destination_back()
+        if not self._go_back() and self._visible_page_name() == "browse-category":
+            self._select_page("browse", record=False)
+
+    def _navigation_button_pressed(
+        self, click: Gtk.GestureClick, _count: int, _x: float, _y: float
+    ) -> None:
+        click.set_state(Gtk.EventSequenceState.CLAIMED)
+        if click.get_button() == 8:
+            self._context_back_requested()
         else:
-            self._go_back()
+            self._go_forward()
 
     def _visible_page_changed(self, stack: Gtk.Stack, _property: GObject.ParamSpec) -> None:
         if self.expected_page == "player":
@@ -9543,26 +10010,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
             )
             self._cache_current_played_video()
             self._enrich_current_youtube_playback()
-        if (
-            self.current_item
-            and self.queue
-            and duration > 0
-            and position + 0.5 >= duration
-            and now - self.playback_started_at >= 1
-            and self.queue_advance_item_id != self.current_item.id
-        ):
-            self.queue_advance_item_id = self.current_item.id
-            GLib.idle_add(
-                self._play_next_queued,
-                self.player_expanded,
-            )
-        if hasattr(self, "mini_play"):
-            self.mini_play.set_icon_name(
-                "media-playback-start-symbolic"
-                if paused
-                else "media-playback-pause-symbolic"
-            )
-            self.mini_play.set_tooltip_text("Play" if paused else "Pause")
         manual_segment: SponsorSegment | None = None
         automatically_skipped = False
         if self.current_item and self.current_item.source == "youtube" and self.mpv_player:
@@ -9591,6 +10038,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self._set_manual_sponsor_segment(manual_segment)
         if self.current_item and now - self.last_history_update >= 10:
             self.history.record(self.current_item, position, duration)
+            if position > 0:
+                finished = bool(duration and position >= duration * 0.9)
+                self._feed_progress(self.current_item, finished)
             self.last_history_update = now
         if (
             self.current_item
@@ -10688,6 +11138,25 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.connection_window.connect("close-request", self._connection_closed)
         self.connection_window.present()
 
+    def _customize_home(self, *_args: object) -> None:
+        self.open_settings()
+
+        def scroll_to_sections(group: Gtk.Widget, _clock: Gdk.FrameClock) -> bool:
+            if not group.get_width():
+                return GLib.SOURCE_CONTINUE
+            scroller = group.get_ancestor(Gtk.ScrolledWindow)
+            viewport = scroller.get_child()
+            viewport.set_scroll_to_focus(False)
+            self.home_order_rows[0].grab_focus()
+            viewport.set_scroll_to_focus(True)
+            adjustment = scroller.get_vadjustment()
+            ok, bounds = group.compute_bounds(scroller)
+            if ok:
+                adjustment.set_value(adjustment.get_value() + bounds.get_y() - 16)
+            return GLib.SOURCE_REMOVE
+
+        self.home_order_group.add_tick_callback(scroll_to_sections)
+
     def open_settings(self) -> None:
         if self.settings_window:
             self.settings_window.present()
@@ -10897,14 +11366,13 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.sponsorblock_rows[category] = category_row
         content.append(playback)
 
+        content.append(self._feed_settings())
+
         self.home_order_group = Adw.PreferencesGroup(
             title="Home sections",
-            description=(
-                "Drag the rows to choose the shelf order. Shelves can be collapsed "
-                "temporarily from Home."
-            ),
+            description="Choose which sections appear on Home. Drag the rows to reorder them.",
         )
-        self.home_order_rows: list[Adw.ActionRow] = []
+        self.home_order_rows: list[Adw.SwitchRow] = []
         content.append(self.home_order_group)
         self._rebuild_home_order_settings()
 
@@ -10942,6 +11410,89 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self._refresh_accounts()
         window.present()
 
+    def _feed_settings(self) -> Adw.PreferencesGroup:
+        feed = self.feed_preferences
+        self.original_feed_options = feed.options.copy()
+        self.feed_reset = False
+        group = Adw.PreferencesGroup(
+            title="YouTube recommendations",
+            description="Applies to Recommended on Home when you close Settings. "
+                        "Continue Watching and search stay available.",
+        )
+
+        def changed(row, _prop, key):
+            if isinstance(row, Adw.ComboRow):
+                feed.options[key] = row.get_selected()
+            elif isinstance(row, Adw.SwitchRow):
+                feed.options[key] = row.get_active()
+            else:
+                feed.options[key] = row.get_text()
+
+        def combo(key, title, labels):
+            row = Adw.ComboRow(title=title, model=Gtk.StringList.new(labels))
+            row.set_selected(feed.options[key])
+            row.connect("notify::selected", changed, key)
+            group.add(row)
+
+        combo("history", "Hide watched videos", [
+            "Off", "Finished in TubeFin", "All local and synced history",
+        ])
+        for key, title, hint in (
+            ("personalize", "Learn from viewing", "Favor topics and channels you finish. "
+             "Use dismissals to lower similar videos."),
+            ("discovery", "Discover new channels", "Favor new creators on familiar topics."),
+            ("diversity", "Mix channels", "Move repeated channels down within each batch."),
+            ("reduce_repeats", "Show fewer repeats", "Lower videos you’ve scrolled past twice."),
+            ("send_feedback", "Send “Not interested” to YouTube",
+             "TubeFin always hides dismissed videos locally."),
+        ):
+            row = Adw.SwitchRow(title=title, subtitle=hint, active=feed.options[key])
+            row.connect("notify::active", changed, key)
+            if key == "personalize":
+                learning = row
+            elif key == "discovery":
+                learning.bind_property("active", row, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+            group.add(row)
+        terms = Adw.EntryRow(title="Hide title phrases, separated by commas")
+        terms.set_text(feed.options["keywords"])
+        terms.connect("notify::text", changed, "keywords")
+        group.add(terms)
+        combo("batch", "Videos per batch", ["36", "72", "108"])
+        blocked = Adw.ExpanderRow(title="Hidden channels")
+        group.add(blocked)
+        blocked.set_visible(bool(feed.blocked))
+
+        def unblock(_button, key, row):
+            feed.blocked.pop(key, None)
+            blocked.remove(row)
+            blocked.set_visible(bool(feed.blocked))
+            self.feed_reset = True
+
+        for key, label in feed.blocked.items():
+            row = Adw.ActionRow(title=label, use_markup=False)
+            button = Gtk.Button(label="Show", valign=Gtk.Align.CENTER)
+            button.connect("clicked", unblock, key, row)
+            row.add_suffix(button)
+            blocked.add_row(row)
+
+        def reset(button, collections):
+            for collection in collections:
+                collection.clear()
+            button.set_label("Cleared")
+            button.set_sensitive(False)
+            self.feed_reset = True
+
+        for title, collections in (
+            ("Learned interests and skips", (feed.channels, feed.words, feed.skips)),
+            ("Locally dismissed videos", (feed.dismissed,)),
+        ):
+            row = Adw.ActionRow(title=title)
+            button = Gtk.Button(label="Clear", valign=Gtk.Align.CENTER)
+            button.connect("clicked", reset, collections)
+            row.add_suffix(button)
+            group.add(row)
+        return group
+
     def _rebuild_home_order_settings(self) -> None:
         group = getattr(self, "home_order_group", None)
         if not group:
@@ -10950,7 +11501,10 @@ class TubeFinWindow(Adw.ApplicationWindow):
             group.remove(row)
         self.home_order_rows = []
         for key in self.home_section_order:
-            row = Adw.ActionRow(title=HOME_SECTION_TITLES.get(key, key))
+            title, _, subtitle = HOME_SECTION_TITLES.get(key, key).partition(" · ")
+            row = Adw.SwitchRow(title=title, subtitle=subtitle)
+            row.set_active(key not in self.hidden_home_sections)
+            row.connect("notify::active", self._home_section_toggled, key)
             handle = Gtk.Image.new_from_icon_name("list-drag-handle-symbolic")
             handle.add_css_class("dim-label")
             handle.set_tooltip_text("Drag to reorder")
@@ -10966,6 +11520,10 @@ class TubeFinWindow(Adw.ApplicationWindow):
             row.add_controller(drop_target)
             group.add(row)
             self.home_order_rows.append(row)
+
+    def _home_section_toggled(self, row: Adw.SwitchRow, _prop: object, key: str) -> None:
+        if not self._set_home_section_visible(key, row.get_active()):
+            row.set_active(key not in self.hidden_home_sections)
 
     @staticmethod
     def _prepare_home_section_drag(
@@ -11159,6 +11717,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         account_ids = [account.id for account in self.oauth_accounts]
 
         def clear() -> None:
+            self.feed_preferences.writer.submit(lambda: None).result()
             self.downloads.shutdown()
             self.thumbnails.shutdown()
             for account_id in account_ids:
@@ -11314,6 +11873,14 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
     def _settings_closed(self, *_args: object) -> bool:
         self.settings_window = None
+        if not self.clearing_all_data and (
+            self.feed_reset or self.original_feed_options != self.feed_preferences.options
+        ):
+            self._save_feed()
+            if self.youtube_browser_session and "recommendations" not in self.hidden_home_sections:
+                self._prune_feed()
+                self._cancel_home_reload()
+                self._refresh_home()
         return False
 
     def _connection_closed(self, *_args: object) -> bool:
@@ -11373,8 +11940,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if self.connection_window:
             self.connection_window.close()
         self.toast_overlay.add_toast(Adw.Toast(title=f"Connected as {session.username}"))
-        self.active_navigation = "browse"
-        self._select_navigation_row("browse")
         self._open_browse_category("movies")
         return GLib.SOURCE_REMOVE
 
@@ -11437,10 +12002,26 @@ class TubeFinWindow(Adw.ApplicationWindow):
         _keycode: int,
         state: Gdk.ModifierType,
     ) -> bool:
+        if self.video_menu.get_visible():
+            return False
         page = self._visible_page_name()
+        modifiers = state & Gtk.accelerator_get_default_mod_mask()
+        # Browse focuses its search entry automatically. Handle navigation
+        # before the editable check, leaving unmodified arrows to the entry.
+        if (
+            modifiers == Gdk.ModifierType.ALT_MASK and keyval in (Gdk.KEY_Left, Gdk.KEY_Right)
+        ) or (not modifiers and keyval in (Gdk.KEY_Back, Gdk.KEY_Forward)):
+            if keyval in (Gdk.KEY_Left, Gdk.KEY_Back):
+                self._context_back_requested()
+            else:
+                self._go_forward()
+            return True
         control = bool(state & Gdk.ModifierType.CONTROL_MASK)
         shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
         alt = bool(state & Gdk.ModifierType.ALT_MASK)
+        if keyval == Gdk.KEY_Escape and self.search_header.get_visible():
+            self._close_search()
+            return True
         if (
             control
             and shift
@@ -11474,8 +12055,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
             focused = focused.get_parent()
 
         if control and keyval in (Gdk.KEY_f, Gdk.KEY_F, Gdk.KEY_l, Gdk.KEY_L):
-            self._select_page("browse")
-            self.global_search.grab_focus()
+            if not self.search_button.get_visible():
+                self._select_page("browse")
+            self._focus_search()
             return True
         if keyval == Gdk.KEY_Escape and page == "player":
             if self._player_is_fullscreen():
@@ -11484,7 +12066,12 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self._leave_player()
             return True
         if page == "player" and self.mpv_player:
-            modifiers = state & Gtk.accelerator_get_default_mod_mask()
+            if (keyval == Gdk.KEY_Menu and not modifiers) or (
+                keyval == Gdk.KEY_F10 and modifiers == Gdk.ModifierType.SHIFT_MASK
+            ):
+                return self._popup_video_menu(
+                    self.mpv_player.get_width() / 2, self.mpv_player.get_height() / 2
+                )
             if keyval in (Gdk.KEY_c, Gdk.KEY_C) and not modifiers:
                 live_chat_available = bool(
                     self._synctube_active()
@@ -11523,6 +12110,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         shortcuts = Gtk.ShortcutsWindow(transient_for=self, modal=True)
         section = Gtk.ShortcutsSection(section_name="general", title="General")
         group = Gtk.ShortcutsGroup(title="Navigation")
+        group.add_shortcut(Gtk.ShortcutsShortcut(title="Go back", accelerator="<Alt>Left"))
+        group.add_shortcut(Gtk.ShortcutsShortcut(title="Go forward", accelerator="<Alt>Right"))
         group.add_shortcut(Gtk.ShortcutsShortcut(title="Reload Home", accelerator="<Control>R"))
         group.add_shortcut(Gtk.ShortcutsShortcut(title="Focus search", accelerator="<Control>F"))
         group.add_shortcut(Gtk.ShortcutsShortcut(title="Leave player", accelerator="Escape"))
@@ -11544,9 +12133,11 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
 
 class TubeFinApplication(Adw.Application):
-    def __init__(self, application_id: str = APP_ID) -> None:
+    def __init__(self, application_id: str = APP_ID, *, defer_setup: bool = False) -> None:
         super().__init__(application_id=application_id, flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.window: TubeFinWindow | None = None
+        self._loading = defer_setup
+        self._pending_files: list[Gio.File] = []
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
@@ -11558,23 +12149,55 @@ class TubeFinApplication(Adw.Application):
         self.set_accels_for_action("app.quit", ["<Control>q"])
 
     def _reload_home(self, *_args: object) -> None:
-        if self.window and self.window._visible_page_name() == "home":
+        if not self._loading and self.window and self.window._visible_page_name() == "home":
             self.window._refresh_home()
 
     def do_activate(self) -> None:
+        if self.window:
+            self.window.present()
+            return
         display = Gdk.Display.get_default()
         if display:
             icon_path = resources.files("tubefin").joinpath("icons")
             Gtk.IconTheme.get_for_display(display).add_search_path(str(icon_path))
-        if not self.window:
-            self.window = TubeFinWindow(self)
-            shortcuts = Gio.SimpleAction.new("shortcuts", None)
-            shortcuts.connect("activate", lambda *_: self.window.show_shortcuts())
-            self.window.add_action(shortcuts)
+        self.window = TubeFinWindow(self)
+        if not self._loading:
+            self._setup_window()
+            self.window.present()
+            return
+
+        # Paint the actual toplevel before loading libmpv or opening the
+        # library, so a cold launch keeps the compositor's tile and focus.
+        self.window.show_loading()
         self.window.present()
+        clock = self.window.get_frame_clock()
+
+        def painted(*_args: object) -> None:
+            clock.disconnect(handler)
+            GLib.idle_add(self._setup_window)
+
+        handler = clock.connect("after-paint", painted)
+
+    def _setup_window(self) -> bool:
+        if not self.window or self.window.get_application() != self:
+            return GLib.SOURCE_REMOVE
+        self.window.setup()
+        shortcuts = Gio.SimpleAction.new("shortcuts", None)
+        shortcuts.connect("activate", lambda *_: self.window.show_shortcuts())
+        self.window.add_action(shortcuts)
+        self._loading = False
+        self._open_files(self._pending_files)
+        self._pending_files.clear()
+        return GLib.SOURCE_REMOVE
 
     def do_open(self, files: list[Gio.File], _n_files: int, _hint: str) -> None:
         self.do_activate()
+        if self._loading:
+            self._pending_files.extend(files)
+            return
+        self._open_files(files)
+
+    def _open_files(self, files: list[Gio.File]) -> None:
         assert self.window is not None
         for file in files:
             try:

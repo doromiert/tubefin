@@ -15,9 +15,10 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Adw, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
 
 from tubefin.models import MediaItem, MediaSection  # noqa: E402
+from tubefin.recommendations import channel  # noqa: E402
 
 
 def icon_label(label: str, icon_name: str) -> Gtk.Widget:
@@ -32,6 +33,83 @@ def labeled_button(label: str, icon_name: str) -> Gtk.Button:
     button.add_css_class("labeled-action")
     button.set_hexpand(False)
     return button
+
+
+class PlayerCollapse(Gtk.Widget):
+    """Animate the last rendered video frame into the mini player's play button."""
+
+    def __init__(self, source: Gtk.Widget, destination: Gtk.Widget) -> None:
+        super().__init__(
+            visible=False, can_target=False, overflow=Gtk.Overflow.HIDDEN,
+            accessible_role=Gtk.AccessibleRole.PRESENTATION,
+        )
+        # Observe the video from the first paint. A new paintable created
+        # during a pending redraw can have the right size but no image.
+        self.source = Gtk.WidgetPaintable.new(source)
+        self.destination = destination
+        self.frame = None
+        self.progress = 0.0
+        self.animation = Adw.TimedAnimation.new(
+            self, 0, 1, 280, Adw.CallbackAnimationTarget.new(self._advance)
+        )
+        self.animation.set_easing(Adw.Easing.EASE_IN_OUT_SINE)
+        self.animation.connect("done", self._finished)
+
+    def play(self) -> bool:
+        video = self.source.get_widget()
+        if not video.get_mapped() or not self.get_settings().props.gtk_enable_animations:
+            return False
+        ok, bounds = video.compute_bounds(self.get_parent())
+        if not ok or bounds.get_width() <= 0 or bounds.get_y() + bounds.get_height() <= 0:
+            return False
+        # Keep the existing render node. Never read video pixels back from the GPU
+        # or reparent the live GLArea during a page change.
+        frame = self.source.get_current_image()
+        if frame.get_intrinsic_width() <= 0 or frame.get_intrinsic_height() <= 0:
+            return False
+        self.start_bounds = bounds
+        self.frame = frame
+        self.set_visible(True)
+        self.animation.play()
+        return True
+
+    def cancel(self) -> None:
+        if self.frame is not None:
+            self.animation.skip()
+
+    def _finished(self, _animation: Adw.Animation) -> None:
+        self.set_visible(False)
+        self.frame = None
+
+    def _advance(self, progress: float) -> None:
+        self.progress = progress
+        self.queue_draw()
+
+    def do_snapshot(self, snapshot: Gtk.Snapshot) -> None:
+        if self.frame is None:
+            return
+        # The mini player first gets allocated after the page changes.
+        ok, end = self.destination.compute_bounds(self)
+        if not ok:
+            return
+        start = self.start_bounds
+        t = self.progress
+        end_height = end.get_width() * start.get_height() / start.get_width()
+        end_y = end.get_y() + (end.get_height() - end_height) / 2
+        width = (1 - t) * start.get_width() + t * end.get_width()
+        height = (1 - t) * start.get_height() + t * end_height
+        x = (1 - t) * start.get_x() + t * end.get_x()
+        y = (1 - t) * start.get_y() + t * end_y
+        snapshot.save()
+        snapshot.translate(Graphene.Point().init(x, y))
+        snapshot.push_opacity(min(1, (1 - t) * 4))
+        clip = Gsk.RoundedRect()
+        clip.init_from_rect(Graphene.Rect().init(0, 0, width, height), min(12, t * 48))
+        snapshot.push_rounded_clip(clip)
+        self.frame.snapshot(snapshot, width, height)
+        snapshot.pop()
+        snapshot.pop()
+        snapshot.restore()
 
 
 class ThumbnailLoader:
@@ -133,6 +211,8 @@ class MediaCard(Gtk.Box):
         on_mark_watched: Callable[[MediaItem], None] | None = None,
         on_share: Callable[[MediaItem], None] | None = None,
         on_preview: Callable[[MediaItem], None] | None = None,
+        show_date: bool = True,
+        on_block_channel: Callable[[MediaItem], None] | None = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.item = item
@@ -203,14 +283,30 @@ class MediaCard(Gtk.Box):
         picture.set_visible(False)
         media_overlay.add_overlay(picture)
 
-        if item.duration_label:
-            duration = Gtk.Label(label=item.duration_label)
-            duration.add_css_class("duration-badge")
-            duration.set_halign(Gtk.Align.END)
-            duration.set_valign(Gtk.Align.END)
-            duration.set_margin_end(8)
-            duration.set_margin_bottom(8)
-            media_overlay.add_overlay(duration)
+        published, estimated = (
+            item.publication_badge if show_date and item.playable else ("", False)
+        )
+        duration = item.duration_label
+        if published or duration:
+            badges = Gtk.Box(spacing=8, valign=Gtk.Align.END)
+            badges.set_margin_start(8)
+            badges.set_margin_end(8)
+            badges.set_margin_bottom(8)
+            if published:
+                date_badge = Gtk.Label(
+                    label=published, halign=Gtk.Align.START, hexpand=True,
+                    ellipsize=Pango.EllipsizeMode.END,
+                )
+                date_badge.add_css_class("thumbnail-badge")
+                date_badge.set_tooltip_text(
+                    "Estimated publication date" if estimated else "Release date"
+                )
+                badges.append(date_badge)
+            if duration:
+                length = Gtk.Label(label=duration, halign=Gtk.Align.END, hexpand=not published)
+                length.add_css_class("thumbnail-badge")
+                badges.append(length)
+            media_overlay.add_overlay(badges)
 
         labels_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=9)
         labels_row.set_size_request(251, 63)
@@ -268,7 +364,7 @@ class MediaCard(Gtk.Box):
         title.set_max_width_chars(15)
         labels.append(title)
 
-        if show_channel and item.subtitle:
+        if show_channel and item.subtitle and item.subtitle != published:
             subtitle = Gtk.Label(label=item.subtitle, xalign=0)
             subtitle.add_css_class("caption")
             subtitle.add_css_class("dim-label")
@@ -373,6 +469,11 @@ class MediaCard(Gtk.Box):
                 dismiss.add_css_class("flat")
                 dismiss.connect("clicked", lambda *_: choose(on_dismiss))
                 actions.append(dismiss)
+                if on_block_channel and channel(item):
+                    block = labeled_button("Don’t recommend channel", "action-unavailable-symbolic")
+                    block.add_css_class("flat")
+                    block.connect("clicked", lambda *_: choose(on_block_channel))
+                    actions.append(block)
             if on_remove:
                 remove = labeled_button("Remove download", "user-trash-symbolic")
                 remove.add_css_class("flat")
@@ -635,7 +736,9 @@ class SectionShelf(Gtk.Box):
         on_download: Callable[[MediaItem], None] | None = None,
         on_remove: Callable[[MediaItem], None] | None = None,
         on_dismiss: Callable[[MediaItem], None] | None = None,
+        on_block_channel: Callable[[MediaItem], None] | None = None,
         expand_cards: bool = False,
+        show_dates: bool = True,
         on_mark_watched: Callable[[MediaItem], None] | None = None,
         on_share: Callable[[MediaItem], None] | None = None,
         on_preview: Callable[[MediaItem], None] | None = None,
@@ -651,7 +754,9 @@ class SectionShelf(Gtk.Box):
         self.on_download = on_download
         self.on_remove = on_remove
         self.on_dismiss = on_dismiss
+        self.on_block_channel = on_block_channel
         self.expand_cards = expand_cards
+        self.show_dates = show_dates
         self.on_mark_watched = on_mark_watched
         self.on_share = on_share
         self.on_preview = on_preview
@@ -663,46 +768,30 @@ class SectionShelf(Gtk.Box):
         self.revealer.set_transition_duration(180)
         self.revealer.set_reveal_child(True)
         self.revealer.set_child(self.content_box)
+        self.collapsed = False
+        self.heading = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         if section.title:
             heading = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             title = Gtk.Label(label=section.title, xalign=0, hexpand=True)
             title.add_css_class("title-2")
+            title.set_ellipsize(Pango.EllipsizeMode.END)
             heading.append(title)
             self.collapse_icon = Gtk.Image.new_from_icon_name("pan-down-symbolic")
             heading.append(self.collapse_icon)
-            toggle = Gtk.Button(child=heading)
+            toggle = Gtk.Button(child=heading, hexpand=True)
             toggle.add_css_class("flat")
             toggle.add_css_class("section-heading")
             toggle.set_tooltip_text("Collapse section")
             toggle.connect("clicked", self._toggle_collapsed)
-            self.append(toggle)
+            self.heading.append(toggle)
+            self.append(self.heading)
         self.append(self.revealer)
 
         if horizontal:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
             row.set_halign(Gtk.Align.CENTER)
             self.row = row
-            for item in section.items:
-                row.append(
-                    MediaCard(
-                        item,
-                        thumbnail_loader,
-                        on_activate,
-                        on_queue,
-                        on_queue_next,
-                        on_save,
-                        on_watch_later,
-                        avatar_resolver,
-                        on_download,
-                        on_remove,
-                        on_dismiss,
-                        show_channel=True,
-                        expand=expand_cards,
-                        on_mark_watched=on_mark_watched,
-                        on_share=on_share,
-                        on_preview=on_preview,
-                    )
-                )
+            self.append_items(section.items)
             scroller = Gtk.ScrolledWindow()
             scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
             scroller.set_propagate_natural_height(True)
@@ -726,11 +815,22 @@ class SectionShelf(Gtk.Box):
 
     def _toggle_collapsed(self, button: Gtk.Button) -> None:
         expanded = not self.revealer.get_reveal_child()
+        self.collapsed = not expanded
         self.revealer.set_reveal_child(expanded)
         self.collapse_icon.set_from_icon_name(
             "pan-down-symbolic" if expanded else "pan-end-symbolic"
         )
         button.set_tooltip_text("Collapse section" if expanded else "Expand section")
+
+    def set_heading_visible(self, visible: bool) -> None:
+        self.heading.set_visible(visible)
+        # A lone section has no toggle, so always show its contents. Restore
+        # the user's temporary collapse choice when the heading returns.
+        self.revealer.set_reveal_child(not visible or not self.collapsed)
+
+    def has_items(self) -> bool:
+        target = self.flow or self.row
+        return target is not None and target.get_first_child() is not None
 
     def _card(self, item: MediaItem) -> MediaCard:
         return MediaCard(
@@ -750,6 +850,8 @@ class SectionShelf(Gtk.Box):
             self.on_mark_watched,
             self.on_share,
             self.on_preview,
+            show_date=self.show_dates,
+            on_block_channel=self.on_block_channel,
         )
 
     def append_items(self, items: list[MediaItem]) -> None:
@@ -798,6 +900,10 @@ class RecommendationShelf(SectionShelf):
         self.window_range = (-1, -1)
         self.columns = 0
         self.row_height = 248
+        self.viewport_width = 0
+        self.visible_range = (0, 0)
+        self.scroll_anchor: tuple[int, float] | None = None
+        self.restore_after_layout = False
         self.scroller = None
         super().__init__(*args, **kwargs)
         self.top_space = Gtk.Box()
@@ -809,6 +915,9 @@ class RecommendationShelf(SectionShelf):
 
     def append_items(self, items: list[MediaItem]) -> None:
         self.items.extend(items)
+
+    def has_items(self) -> bool:
+        return bool(self.items)
 
     def remove_item(self, item_id: str) -> None:
         self.items = [item for item in self.items if item.id != item_id]
@@ -822,14 +931,43 @@ class RecommendationShelf(SectionShelf):
         if not self.get_mapped() or self.content_box.get_width() <= 0:
             return
         viewport_widget = scroller.get_child()
-        content = viewport_widget.get_child() if isinstance(viewport_widget, Gtk.Viewport) else viewport_widget
+        content = (
+            viewport_widget.get_child()
+            if isinstance(viewport_widget, Gtk.Viewport)
+            else viewport_widget
+        )
         ok, bounds = self.content_box.compute_bounds(content)
         if not ok:
             return
         viewport = max(1, scroller.get_height())
         width = max(1, self.content_box.get_width())
         columns = max(1, min(20, (width + 10) // 281))
-        y = max(0, scroller.get_vadjustment().get_value() - bounds.get_y())
+        adjustment = scroller.get_vadjustment()
+        top = bounds.get_y()
+        y = max(0, adjustment.get_value() - top)
+        # Keep the first visible video in view as the rows reflow. Collapsing
+        # navigation can also move keyboard focus to the start of the feed.
+        if self.scroll_anchor and (
+            self.restore_after_layout or width != self.viewport_width and adjustment.get_value() > 0
+        ):
+            index, offset = self.scroll_anchor
+            y = index // columns * self.row_height + offset
+            # A narrower grid may need a taller scroll range than GTK has
+            # allocated yet. Its adjustment emits "changed" after layout.
+            self.restore_after_layout = (
+                columns < self.columns and top + y > adjustment.get_upper() - viewport
+            )
+            if not self.restore_after_layout:
+                adjustment.set_value(top + y)
+        else:
+            row, offset = divmod(y, self.row_height)
+            self.scroll_anchor = (int(row) * columns, offset) if y > 0 else None
+        self.viewport_width = width
+        offset_y = adjustment.get_value() - top
+        self.visible_range = (
+            max(0, math.floor(offset_y / self.row_height)) * columns,
+            max(0, math.ceil((offset_y + viewport) / self.row_height)) * columns,
+        )
         rows = math.ceil(len(self.items) / columns)
         first_row = min(rows, max(0, math.floor((y - viewport) / self.row_height)))
         last_row = min(rows, math.ceil((y + 2 * viewport) / self.row_height))
@@ -843,7 +981,8 @@ class RecommendationShelf(SectionShelf):
             for index, item in enumerate(self.items[first:last]):
                 if item.id not in current:
                     self.flow.insert(self._card(item), index)
-            self.flow.set_min_children_per_line(columns)
+            # The current allocation limits the visible row, never the window's
+            # minimum width. A tiled window must be able to lose columns again.
             self.flow.set_max_children_per_line(columns)
             self.window_range = (first, last)
             self.columns = columns

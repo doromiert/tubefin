@@ -91,6 +91,7 @@ python.pkgs.buildPythonApplication {
     gappsWrapperArgs+=(
       --set GDK_MEDIA_ONLY_HDR 1
       --set GDK_DEBUG color-mgmt,force-offload
+      --suffix XDG_DATA_DIRS : ${pkgs.adwaita-icon-theme}/share
       --prefix GI_TYPELIB_PATH : ${mediaGtk}/lib/girepository-1.0
       --prefix LD_LIBRARY_PATH : ${mediaGtk}/lib
       --prefix PATH : ${
@@ -127,6 +128,8 @@ python.pkgs.buildPythonApplication {
       $out/share/metainfo/com.neg-zero.Tubefin.metainfo.xml
     install -Dm644 data/com.neg-zero.Tubefin.svg \
       $out/share/icons/hicolor/scalable/apps/com.neg-zero.Tubefin.svg
+    install -Dm644 data/com.neg-zero.Tubefin-symbolic.svg \
+      $out/share/icons/hicolor/symbolic/apps/com.neg-zero.Tubefin-symbolic.svg
   '';
 
   meta = {

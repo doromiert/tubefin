@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -187,6 +188,7 @@ class YouTubeServiceTests(unittest.TestCase):
         arguments = service._run.call_args.args  # type: ignore[union-attr]
         self.assertEqual(arguments[arguments.index("--playlist-start") + 1], "13")
         self.assertEqual(arguments[arguments.index("--playlist-end") + 1], "24")
+        self.assertIn("youtubetab:approximate_date", arguments)
 
     def test_history_feed_resolves_channel_metadata_instead_of_staying_flat(self) -> None:
         service = YouTubeService("firefox")
@@ -358,12 +360,39 @@ class YouTubeServiceTests(unittest.TestCase):
         self.assertEqual(item.duration_label, "2:05")
         self.assertEqual(item.payload["webpage_url"], "https://www.youtube.com/watch?v=abc123")
 
+    def test_video_dates_prefer_exact_values_and_format_estimates_the_same_way(self) -> None:
+        expected = f"1 {date(2024, 1, 1):%b %Y}"
+        for key, value in (
+            ("upload_date", "20240101"),
+            ("upload_date", "2024-01-01T22:15:00Z"),
+            ("release_date", "20240101"),
+            ("release_timestamp", 1704067200),
+        ):
+            with self.subTest(key=key, value=value):
+                item = YouTubeService._item(
+                    {"id": "test", "timestamp": 1735689600, key: value}
+                )
+                self.assertEqual(item.publication_badge, (expected, False))
+        item = YouTubeService._item({"id": "test", "timestamp": 1704067200})
+        self.assertEqual(item.publication_badge, (expected, True))
+
+    def test_video_dates_handle_partial_or_invalid_metadata(self) -> None:
+        item = MediaItem("test", "Example", source="jellyfin")
+        self.assertEqual(item.publication_label, "")
+        item.payload.update(upload_date="20250230", timestamp="bad date")
+        self.assertEqual(item.publication_label, "")
+        item.payload["ProductionYear"] = 2023
+        self.assertEqual(item.publication_label, "2023")
+        item.payload["PremiereDate"] = "2023-08-03T00:00:00.0000000Z"
+        self.assertEqual(item.publication_label, f"3 {date(2023, 8, 3):%b %Y}")
+
     def test_search_renderer_maps_channel_navigation_and_avatar(self) -> None:
         item = YouTubeService._search_renderer_item(
             {
                 "videoId": "abc123",
                 "title": {"runs": [{"text": "A result"}]},
                 "lengthText": {"simpleText": "1:02"},
+                "publishedTimeText": {"simpleText": "3 weeks ago"},
                 "longBylineText": {
                     "runs": [
                         {
@@ -386,6 +415,8 @@ class YouTubeServiceTests(unittest.TestCase):
             }
         )
 
+        self.assertTrue(item.publication_label)
+        self.assertTrue(item.publication_badge[1])
         self.assertEqual(item.duration_seconds, 62)
         self.assertEqual(item.payload["channel_url"], "https://www.youtube.com/@creator")
         self.assertEqual(item.payload["channel_avatar_url"], "https://example/avatar.jpg")
@@ -644,6 +675,39 @@ class JellyfinServiceTests(unittest.TestCase):
 
 
 class ConfigStoreTests(unittest.TestCase):
+    def test_hidden_home_sections_preserve_order_and_other_settings(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}),
+        ):
+            store = ConfigStore()
+            self.assertEqual(store.load_hidden_home_sections(), set())
+            order = store.load_home_section_order()[::-1]
+            store.save_home_section_order(order)
+            store.save_hidden_home_sections({"offline", "recommendations", "unknown"})
+            store.save_player_settings(buffer_seconds=60)
+            reopened = ConfigStore()
+            self.assertEqual(reopened.load_hidden_home_sections(), {"offline", "recommendations"})
+            self.assertEqual(reopened.load_home_section_order(), order)
+            reopened.save_home_section_order(order[1:] + order[:1])
+            self.assertEqual(store.load_hidden_home_sections(), {"offline", "recommendations"})
+            reopened.save_hidden_home_sections(set())
+            self.assertEqual(store.load_hidden_home_sections(), set())
+            self.assertEqual(store.load_player_settings()["buffer_seconds"], 60)
+
+    def test_malformed_home_visibility_is_ignored(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}),
+        ):
+            store = ConfigStore()
+            store.directory.mkdir()
+            for home in (True, {"hidden_sections": "offline"}, {"hidden_sections": [[], "old"]}):
+                store.path.write_text(json.dumps({"home": home}))
+                self.assertEqual(store.load_hidden_home_sections(), set())
+                store.save_hidden_home_sections({"offline"})
+                self.assertEqual(store.load_hidden_home_sections(), {"offline"})
+
     def test_session_round_trip_uses_private_file_permissions(self) -> None:
         with (
             tempfile.TemporaryDirectory() as directory,

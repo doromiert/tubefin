@@ -97,10 +97,10 @@ def main() -> int:
             while navigation_row:
                 navigation_names.add(navigation_row.get_name())
                 navigation_row = navigation_row.get_next_sibling()
-            assert navigation_names == {"home", "browse", "library"}
+            assert navigation_names == {"home", "browse", "subscriptions", "library", "requests"}
             assert window.sidebar_download.get_visible()
             assert not window.channel_grid.show_channel
-            assert window.channel_subscribe.has_css_class("pill")
+            assert window.channel_subscribe.has_css_class("circular")
             assert window.channel_notifications.get_size_request() == (40, 40)
             enriched_history_item = window._history_display_item(
                 MediaItem(
@@ -174,11 +174,13 @@ def main() -> int:
             original_seek_relative = window.mpv_player.seek_relative
             original_toggle_pause = window.mpv_player.toggle_pause
             original_previous = window._play_previous_queued
-            original_next = window._skip_queued
+            original_next = window._play_next_queued
             window.mpv_player.seek_relative = lambda seconds: key_seeks.append(seconds)
             window.mpv_player.toggle_pause = lambda: pause_calls.append(True)
-            window._play_previous_queued = lambda: previous_calls.append(True)
-            window._skip_queued = lambda: next_calls.append(True)
+            window._play_previous_queued = lambda reveal_player: previous_calls.append(
+                reveal_player
+            )
+            window._play_next_queued = lambda reveal_player: next_calls.append(reveal_player)
             for key in (Gdk.KEY_h, Gdk.KEY_Left, Gdk.KEY_l, Gdk.KEY_Right):
                 assert window._key_pressed(None, key, 0, Gdk.ModifierType(0))
             assert key_seeks == [-10, -10, 10, 10]
@@ -195,7 +197,7 @@ def main() -> int:
             window.mpv_player.seek_relative = original_seek_relative
             window.mpv_player.toggle_pause = original_toggle_pause
             window._play_previous_queued = original_previous
-            window._skip_queued = original_next
+            window._play_next_queued = original_next
 
             class Device:
                 def __init__(self, source: Gdk.InputSource) -> None:
@@ -295,9 +297,10 @@ def main() -> int:
             assert playlist_aspect.get_size_request() == (270, 152)
             window._show_playlist("playlist")
             playlist_row = window.playlist_items.get_first_child().get_child()
-            playlist_thumbnail = playlist_row.get_first_child().get_next_sibling()
-            playlist_thumbnail = playlist_thumbnail.get_next_sibling()
-            assert playlist_thumbnail.get_size_request() == (270, 152)
+            number = playlist_row.get_first_child().get_next_sibling()
+            thumbnail = number.get_next_sibling().get_child().get_first_child()
+            assert thumbnail.measure(Gtk.Orientation.HORIZONTAL, -1)[0] == 270
+            assert thumbnail.measure(Gtk.Orientation.VERTICAL, -1)[0] == 152
             assert window.header.get_title_widget() != window.playlist_title
             assert window.context_back.get_visible()
             window._save_item(MediaItem("save", "Choose a playlist", source="youtube"))
@@ -334,8 +337,9 @@ def main() -> int:
                 )
             )
             comment_card = window.comments_box.get_first_child()
-            comment_button = comment_card.get_first_child()
-            replies = comment_button.get_next_sibling()
+            comment_actions = comment_card.get_first_child().get_next_sibling()
+            comment_button = comment_actions.get_last_child()
+            replies = comment_actions.get_next_sibling()
             assert not replies.get_visible()
             comment_button.emit("clicked")
             assert replies.get_visible()
@@ -344,12 +348,13 @@ def main() -> int:
                 CommentPage([Comment("no-replies", "Viewer", "Another comment")])
             )
             comment_card = window.comments_box.get_first_child()
-            comment_button = comment_card.get_first_child()
-            replies = comment_button.get_next_sibling()
+            comment_actions = comment_card.get_first_child().get_next_sibling()
+            comment_button = comment_actions.get_last_child()
+            replies = comment_actions.get_next_sibling()
             comment_button.emit("clicked")
             assert replies.get_visible()
             assert replies.get_first_child().get_label() == "No replies to this comment yet."
-            assert comment_button.get_child().get_last_child().get_first_child().get_label() == (
+            assert comment_button.get_child().get_first_child().get_label() == (
                 "Hide replies"
             )
             comment_loads: list[bool] = []
@@ -397,10 +402,9 @@ def main() -> int:
                 window._select_page(destination, record=False)
                 window._show_player()
                 assert window._visible_page_name() == "player"
-                assert window.syncing_navigation
                 # GTK may report the formerly focused row again while the
                 # player reveal changes the layout. It must not navigate.
-                window._navigation_changed(window.navigation, home_row)
+                window.navigation.emit("row-selected", home_row)
                 assert window._visible_page_name() == "player"
             window._set_visible_page("channel", record=False)
             window._show_player()

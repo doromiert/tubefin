@@ -21,6 +21,10 @@
   min-width: 260px;
 }
 
+.narrow .search-strip searchentry {
+  min-width: 100px;
+}
+
 .hero {
   padding: 18px 24px 2px;
 }
@@ -97,6 +101,10 @@
 .media-card-target:checked {
   background: transparent;
   box-shadow: none;
+}
+
+button.replay > image {
+  transform: scaleX(-1);
 }
 
 .mini-control {
@@ -177,7 +185,7 @@
   font-weight: 650;
 }
 
-.duration-badge {
+.thumbnail-badge {
   padding: 2px 6px;
   border-radius: 5px;
   color: white;
@@ -257,14 +265,19 @@
   background: @headerbar_bg_color;
 }
 
+/* Dim only the buttons when inactive. The sidebar background continues
+ * through the toolbar and must stay opaque on both sides of the divider. */
+.content-toolbar > .top-bar:backdrop > windowhandle {
+  filter: none;
+}
+
+.content-header-overlay:backdrop {
+  filter: opacity(0.5);
+}
+
 .content-header-overlay {
   background: transparent;
   box-shadow: none;
-}
-
-.player-sidebar-header-background {
-  border-left: 1px solid color-mix(in srgb, currentColor 16%, transparent);
-  background: @view_bg_color;
 }
 
 .mpv-controls {
@@ -427,6 +440,7 @@
   min-width: 0;
 }
 
+.player-sidebar-header-background,
 .comments-sidebar,
 .live-chat-sidebar,
 .queue-sidebar {
@@ -434,17 +448,65 @@
   background: @view_bg_color;
 }
 
-.queue-list {
+.queue-list,
+.queue-list > row {
+  margin: 0;
+  padding: 0;
   background: transparent;
+  box-shadow: none;
 }
 
 .queue-row {
-  padding: 4px 2px;
-  border-radius: 10px;
+  min-height: 36px;
+  margin: 1px 0;
+  padding: 5px 0;
+  border-radius: 9px;
+}
+
+.queue-row:hover {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+
+.queue-row.current {
+  background: alpha(@accent_bg_color, 0.16);
+}
+
+.queue-row.current:hover {
+  background: alpha(@accent_bg_color, 0.23);
+}
+
+.queue-drag-icon {
+  border-radius: 9px;
+  background: @view_bg_color;
+}
+
+.queue-row > button.flat {
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.queue-row > .queue-play {
+  font-weight: normal;
+}
+
+.queue-row.current > .queue-play {
+  font-weight: bold;
+}
+
+.queue-remove {
+  min-width: 34px;
+  min-height: 34px;
+  opacity: 0.65;
+}
+
+.queue-remove:hover {
+  color: @destructive_color;
+  opacity: 1;
 }
 
 .player-sidebar-content {
-  padding: 14px;
+  padding: 12px;
 }
 
 .comment-composer {
@@ -469,11 +531,18 @@ textview.comment-entry text {
 }
 
 .player-sidebar-resize-handle {
-  min-width: 10px;
+  min-width: 12px;
 }
 
-.player-sidebar-resize-handle:hover {
-  background: alpha(@accent_bg_color, 0.28);
+.player-sidebar-grip {
+  min-width: 3px;
+  min-height: 32px;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 28%, transparent);
+}
+
+.player-sidebar-resize-handle:hover .player-sidebar-grip {
+  background: @accent_color;
 }
 
 .live-chat-message {
@@ -511,6 +580,17 @@ textview.comment-entry text {
 .playlist-item-picture {
   min-height: 152px;
   min-width: 270px;
+}
+
+.narrow .playlist-item-picture {
+  min-height: 54px;
+  min-width: 96px;
+  border-radius: 6px;
+}
+
+.narrow .playlist-items {
+  margin-left: 6px;
+  margin-right: 6px;
 }
 
 .details-actions {
@@ -567,7 +647,7 @@ textview.comment-entry text {
 }
 
 .mini-player {
-  padding: 9px 14px;
+  padding: 9px;
   border-top: 1px solid alpha(@borders, 0.7);
   background: @headerbar_bg_color;
 }
