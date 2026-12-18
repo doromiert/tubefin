@@ -484,6 +484,7 @@ class MediaCard(Gtk.Box):
                 tooltip_text="More actions",
                 popover=popover,
             )
+            self.actions_button = action_button
             popover.connect(
                 "closed", lambda *_: menu_stack.set_visible_child_name("actions")
             )
@@ -959,6 +960,32 @@ class RecommendationShelf(SectionShelf):
         super().remove_item(item_id)
         if self.scroller is not None:
             self.update_window(self.scroller)
+
+    def retain_items(self, items: list[MediaItem]) -> None:
+        # Removing the focused menu makes GtkFlowBox select its first child,
+        # which is a full viewport above the visible rows in this virtual grid.
+        cards = self.cards()
+        keep = {item.id for item in items}
+        focus = self.get_root().get_focus() if self.get_root() else None
+        for index, card in enumerate(cards):
+            if card.item.id in keep or not focus or not focus.is_ancestor(card):
+                continue
+            neighbors = cards[index + 1:] + cards[:index][::-1]
+            target = next((c for c in neighbors if c.item.id in keep), None)
+            viewport = self.scroller.get_child() if self.scroller else None
+            if isinstance(viewport, Gtk.Viewport):
+                tracking = viewport.get_scroll_to_focus()
+                viewport.set_scroll_to_focus(False)
+            if target:
+                target.actions_button.grab_focus()
+            else:
+                self.get_root().set_focus(None)
+            if isinstance(viewport, Gtk.Viewport):
+                viewport.set_scroll_to_focus(tracking)
+            break
+        self.items = items.copy()
+        self.window_range = (-1, -1)
+        self.visible_range = (0, 0)
 
     def update_window(self, scroller: Gtk.ScrolledWindow) -> None:
         self.scroller = scroller

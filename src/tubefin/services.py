@@ -772,7 +772,7 @@ class YouTubeService:
             str(video_url),
         )
 
-    def dismiss_recommendation(self, video_id: str) -> None:
+    def dismiss_recommendation(self, token: str, config: dict[str, Any]) -> None:
         if not self.browser:
             raise ServiceError("Connect a browser session before sending recommendation feedback.")
         cookie_path = self._export_browser_cookies()
@@ -780,19 +780,6 @@ class YouTubeService:
             jar = http.cookiejar.MozillaCookieJar(cookie_path)
             jar.load(ignore_discard=True, ignore_expires=True)
             opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-            homepage = urllib.request.Request(
-                self.PERSONAL_FEEDS["home"],
-                headers={
-                    "Accept-Language": "en-US,en;q=0.8",
-                    "User-Agent": "Mozilla/5.0 TubeFin/0.1",
-                },
-            )
-            with opener.open(homepage, timeout=30) as response:
-                html = response.read(8 * 1024 * 1024).decode("utf-8", errors="ignore")
-            config = self._youtube_page_config(html)
-            token = self._recommendation_feedback_token(html, video_id)
-            if not token:
-                raise ServiceError("YouTube no longer listed that recommendation.")
             api_key = config.get("INNERTUBE_API_KEY")
             context = config.get("INNERTUBE_CONTEXT")
             if not api_key or not isinstance(context, dict):
@@ -803,6 +790,7 @@ class YouTubeService:
                     cookie.value
                     for cookie in jar
                     if cookie.name in {"SAPISID", "__Secure-3PAPISID"}
+                    and cookie.domain.lstrip(".") in {"youtube.com", "www.youtube.com"}
                 ),
                 "",
             )
@@ -835,6 +823,12 @@ class YouTubeService:
             with opener.open(request, timeout=30) as response:
                 if response.status >= 300:
                     raise ServiceError(f"YouTube rejected feedback (HTTP {response.status}).")
+                result = json.loads(response.read(1024 * 1024))
+                if result.get("error") or any(
+                    action.get("isProcessed") is False
+                    for action in result.get("feedbackResponses", [])
+                ):
+                    raise ServiceError("YouTube declined this feedback.")
         except urllib.error.HTTPError as error:
             raise ServiceError(
                 f"YouTube rejected recommendation feedback (HTTP {error.code})."
@@ -1422,29 +1416,18 @@ class YouTubeService:
                 config.update(value)
         return config
 
-    @classmethod
-    def _recommendation_feedback_token(cls, html: str, video_id: str) -> str:
-        match = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.DOTALL)
-        if not match:
-            return ""
-        try:
-            data = json.loads(match.group(1))
-        except json.JSONDecodeError:
-            return ""
-
+    @staticmethod
+    def _recommendation_feedback_token(data: dict, video_id: str) -> str:
         def walk(value: object) -> str:
             if isinstance(value, dict):
                 title = value.get("title")
                 label = title.get("content") if isinstance(title, dict) else ""
                 if label == "Not interested":
-                    endpoint = (
-                        value.get("rendererContext", {})
-                        .get("commandContext", {})
-                        .get("onTap", {})
-                        .get("innertubeCommand", {})
-                        .get("feedbackEndpoint", {})
-                    )
-                    if endpoint.get("contentId") == video_id:
+                    endpoint = value
+                    for key in ("rendererContext", "commandContext", "onTap",
+                                "innertubeCommand", "feedbackEndpoint"):
+                        endpoint = endpoint.get(key) if isinstance(endpoint, dict) else None
+                    if isinstance(endpoint, dict) and endpoint.get("contentId") == video_id:
                         return str(endpoint.get("feedbackToken") or "")
                 for child in value.values():
                     found = walk(child)
@@ -3430,6 +3413,36 @@ class RecommendationFeed:
         self.lock = threading.Lock()
         self.entries = self._entries()
         self.exhausted = False
+        self.feedback: dict[str, tuple[str, dict]] = {}
+
+    def _capture_feedback(self, client) -> None:
+        # yt-dlp strips card menus when flattening videos. Observe the raw cards
+        # on this feed's private extractor, including its continuation responses.
+        extractor = client.get_info_extractor("YoutubeTab")
+        entries = getattr(extractor, "_entries", None)
+        extract = getattr(extractor, "_extract_lockup_view_model", None)
+        if not callable(entries) or not callable(extract):
+            return
+        config = {}
+
+        def tab_entries(*args, **kwargs):
+            settings = args[2] if len(args) > 2 else kwargs.get("ytcfg")
+            if isinstance(settings, dict):
+                for key in ("INNERTUBE_API_KEY", "INNERTUBE_CONTEXT",
+                            "INNERTUBE_CONTEXT_CLIENT_NAME"):
+                    config[key] = settings.get(key)
+            return entries(*args, **kwargs)
+
+        def video(renderer, *args, **kwargs):
+            item = extract(renderer, *args, **kwargs)
+            if isinstance(item, dict) and item.get("id") and config.get("INNERTUBE_API_KEY"):
+                token = self.service._recommendation_feedback_token(renderer, item["id"])
+                if token:
+                    self.feedback[item["id"]] = (token, config.copy())
+            return item
+
+        extractor._entries = tab_entries
+        extractor._extract_lockup_view_model = video
 
     def _entries(self) -> Iterator[MediaItem]:
         cookie_path = self.service._export_browser_cookies()
@@ -3443,6 +3456,7 @@ class RecommendationFeed:
                 "lazy_playlist": True, "quiet": True, "no_warnings": True,
                 "socket_timeout": 10, "retries": 1, "extractor_retries": 1,
             }) as client:
+                self._capture_feedback(client)
                 data = client.extract_info(self.service.PERSONAL_FEEDS["home"],
                                            download=False, process=False)
                 for _ in range(5):

@@ -342,11 +342,36 @@ class YouTubeServiceTests(unittest.TestCase):
                 }
             }
         }
-        html = f"<script>var ytInitialData = {json.dumps(initial)};</script>"
-
-        token = YouTubeService._recommendation_feedback_token(html, "video-id")
+        token = YouTubeService._recommendation_feedback_token(initial, "video-id")
 
         self.assertEqual(token, "feedback-token")
+        service = YouTubeService("firefox")
+        feed = service.recommendation_feed()
+        client = Mock()
+        extractor = client.get_info_extractor.return_value
+        extractor._extract_lockup_view_model.return_value = {"id": "video-id"}
+        feed._capture_feedback(client)
+        config = {"INNERTUBE_API_KEY": "test", "INNERTUBE_CONTEXT": {"client": {}}}
+        extractor._entries(None, None, config)
+        extractor._extract_lockup_view_model(initial)
+        with tempfile.TemporaryDirectory() as tmp:
+            cookies = Path(tmp) / "cookies.txt"
+            cookies.write_text(
+                "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\ttest\n"
+            )
+            with (
+                patch.object(service, "_export_browser_cookies", return_value=str(cookies)),
+                patch("urllib.request.build_opener") as build,
+            ):
+                opened = build.return_value.open
+                response = opened.return_value.__enter__.return_value
+                response.status = 200
+                response.read.return_value = b'{"feedbackResponses":[{"isProcessed":true}]}'
+                service.dismiss_recommendation(*feed.feedback["video-id"])
+                opened.assert_called_once()
+                request = opened.call_args.args[0]
+                self.assertEqual(request.get_method(), "POST")
+                self.assertEqual(json.loads(request.data)["feedbackTokens"], ["feedback-token"])
 
     def test_comments_limit_parent_threads_instead_of_replies(self) -> None:
         service = YouTubeService("firefox")

@@ -135,19 +135,20 @@ when available. Hover over the date to see whether it is an estimate.
 
 Open **☰ → Tune Recommendations…** to adjust the signed-in Recommended section.
 Try “Show me Linux and robotics under 30 minutes from the last week, no politics,
-hide watched”. Choose **Read prompt**, review the fields and select **Apply**.
+hide watched”. Press Enter, review the live preview and select **Apply**.
 The local parser recognizes simple English phrases. It updates the fields it
 recognizes, leaving other settings in place. Reset tuning for a fresh start.
 The prompt stays on the device. TubeFin ranks videos supplied by YouTube, so
 a topic with no candidates may have no matches.
 
-Use **Show more of** or **Show less of** for comma-separated title phrases.
+In **Interests**, expand **Show more of** or **Show less of**. Pick a suggestion
+from Home or type a title phrase and press Enter. Click a chip to remove it.
 Favorite channels match exact names or available handles. Choose **Only show
 preferred topics or channels** to require at least one match. Duration and
-age limits exclude videos with missing metadata. The preview shows the top
-three matches in a sample from Home. Reloading can bring different candidates.
+age limits in **Filters** exclude videos with missing metadata. The preview shows
+up to eight matches from Home. In narrow windows, tap **Preview** to open it. Reloading can bring different candidates.
 
-The eight sliders adjust the influence of YouTube’s order, topic preferences,
+The eight sliders in **Ranking** adjust the influence of YouTube’s order, topic preferences,
 favorite channels, recent uploads, learned interests, discovery, channel
 variety and skipped videos. A weight of zero disables that ranking signal.
 Filters still apply. The same editor is available from **Customize Home…**.

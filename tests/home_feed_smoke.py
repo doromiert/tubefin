@@ -106,7 +106,7 @@ def setup(*_):
     w.youtube.channel_avatar = lambda _: None
     w._sync_online_subscriptions = lambda: None
     w._sync_online_history = lambda: None
-    w.youtube.dismiss_recommendation = lambda _: None
+    w.youtube.dismiss_recommendation = Mock()
 
     def feed(*pages):
         source = Mock()
@@ -261,7 +261,47 @@ def check_window():
 def scrolled():
     check_window()
     w.home_scroller.get_vadjustment().set_value(10000)
-    later(cancel_reload)
+    later(dismiss_deep_card)
+
+
+def dismiss_deep_card():
+    shelf = w.recommendation_shelf
+    adjustment = w.home_scroller.get_vadjustment()
+    position = adjustment.get_value()
+    first = shelf.visible_range[0]
+    target = shelf.items[first + shelf.columns]
+    card = next(card for card in shelf.cards() if card.item.id == target.id)
+
+    def descendants(widget):
+        yield widget
+        for child in widget:
+            yield from descendants(child)
+
+    w.recommendation_feedback[target.id] = ("original-card", {"context": "test"})
+    menu = next(c for c in descendants(card) if isinstance(c, Gtk.MenuButton))
+    menu.grab_focus()
+    menu.popup()
+
+    def dismiss():
+        label = next(c for c in descendants(menu.get_popover())
+                     if isinstance(c, Gtk.Label) and c.get_label() == "Not interested")
+        button = label.get_ancestor(Gtk.Button)
+        button.grab_focus()
+        button.emit("clicked")
+        later(verify)
+
+    def verify():
+        w.youtube.dismiss_recommendation.assert_called_once_with(
+            "original-card", {"context": "test"}
+        )
+        assert target.id not in w.recommendation_feedback
+        assert target.id not in {v.id for v in shelf.items}
+        assert abs(adjustment.get_value() - position) < 1, (position, adjustment.get_value())
+        check_window()
+        print("DEEP_DISMISS_POSITION_PASS", flush=True)
+        cancel_reload()
+
+    later(dismiss, 60)
 
 
 def cancel_reload():

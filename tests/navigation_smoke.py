@@ -174,6 +174,21 @@ def check_tuner():
 
     dialog = open_tuner()
     assert dialog.get_mapped()
+    assert dialog.split.get_show_sidebar()
+    picker = dialog.controls["preferred"]
+    picker.set_expanded(True)
+    picker.suggested.get_first_child().emit("clicked")
+    assert picker.get_text() == "robotics"
+    picker.selected.get_first_child().emit("clicked")
+    assert not picker.get_text()
+    dialog.set_default_size(360, 640)
+    spin(100)
+    assert dialog.split.get_collapsed() and not dialog.split.get_show_sidebar()
+    dialog.split.set_show_sidebar(True)
+    spin()
+    assert dialog.summary.get_mapped()
+    dialog.split.set_show_sidebar(False)
+    dialog.stack.set_visible_child_name("ranking")
     assert dialog.controls["personalize"].get_active()
     dialog.controls["personalize"].set_active(False)
     assert not dialog.discovery_row.get_sensitive()
@@ -189,7 +204,9 @@ def check_tuner():
     dialog.close()
     assert not w.feed_preferences.options["preferred"]
     dialog = open_tuner()
-    dialog.controls["preferred"].set_text("robotics")
+    picker = dialog.controls["preferred"]
+    picker.entry.set_text("robotics")
+    picker.entry.emit("activate")
     dialog.controls["youtube_weight"].set_value(0)
     spin(130)
     assert "Robotics" in dialog.preview[0].get_label()

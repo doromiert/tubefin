@@ -517,6 +517,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.recommendation_items: list[MediaItem] = []
         self.feed_sample: list[MediaItem] = []
         self.recommendation_seen_ids: set[str] = set()
+        self.recommendation_feedback: dict[str, tuple[str, dict]] = {}
         self.recommendation_loading = False
         self.recommendation_misses = 0
         self.recommendation_issue = ""
@@ -3961,6 +3962,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.recommendation_shelf = None
         self.recommendation_items = []
         self.recommendation_seen_ids.clear()
+        self.recommendation_feedback.clear()
         self.feed_sample = []
         self.feed_preferences.passed.clear()
         self.recommendation_loading = False
@@ -4269,6 +4271,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if generation != self.recommendation_generation:
             return GLib.SOURCE_REMOVE
         self.recommendation_loading = False
+        # Keep actions out of MediaItem.payload, which also goes into history.
+        feedback = getattr(self.recommendation_feed, "feedback", None)
         # A continuation chain is finite. Start a new one on demand without
         # discarding the scroll position or bringing back dismissed videos.
         if exhausted:
@@ -4277,11 +4281,14 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.feed_sample = list({item.id: item for item in items[:108] if item.id}.values())
         fresh = []
         for item in items:
+            action = feedback.pop(item.id, None) if isinstance(feedback, dict) else None
             if (
                 item.id and item.id not in self.recommendation_seen_ids
                 and self.feed_preferences.allows(item, self._is_marked_watched(item))
             ):
                 self.recommendation_seen_ids.add(item.id)
+                if action:
+                    self.recommendation_feedback[item.id] = action
                 fresh.append(replace(item, payload={**item.payload, "recommendation": True}))
         if not fresh:
             # A new extraction may overlap the previous one. Advance through
@@ -4363,9 +4370,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if len(keep) == len(self.recommendation_items):
             return
         self.recommendation_items = keep
-        shelf.items = keep.copy()
-        shelf.window_range = (-1, -1)
-        shelf.visible_range = (0, 0)
+        shelf.retain_items(keep)
         self._sync_home_visibility()
         self._home_scroll_changed(self.home_scroller.get_vadjustment())
 
@@ -4382,16 +4387,17 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.feed_preferences.dismiss(item)
         self._save_feed()
         self._prune_feed()
-        if not self.feed_preferences.options["send_feedback"]:
-            self.toast_overlay.add_toast(Adw.Toast(title="Hidden from recommendations"))
+        action = self.recommendation_feedback.pop(item.id, None)
+        if not self.feed_preferences.options["send_feedback"] or not action:
+            self.toast_overlay.add_toast(Adw.Toast(title="Hidden in TubeFin", timeout=2))
             return
         run_async(
-            lambda: self.youtube.dismiss_recommendation(item.id),
-            lambda _result: self.toast_overlay.add_toast(
-                Adw.Toast(title="Recommendation removed from YouTube")
+            lambda: self.youtube.dismiss_recommendation(*action),
+            lambda _: self.toast_overlay.add_toast(
+                Adw.Toast(title="Marked as not interested", timeout=2)
             ),
-            lambda error: self.toast_overlay.add_toast(
-                Adw.Toast(title=f"Removed locally; YouTube feedback failed: {error}")
+            lambda _: self.toast_overlay.add_toast(
+                Adw.Toast(title="Hidden in TubeFin only", timeout=2)
             ),
         )
 
@@ -11574,7 +11580,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             else:
                 self._apply_feed_settings()
 
-        FeedTuner(parent, self.feed_preferences, self.feed_sample, apply).present()
+        FeedTuner(parent, self.feed_preferences, self.feed_sample, apply, self.thumbnails).present()
 
     def _apply_feed_settings(self):
         self._save_feed()
