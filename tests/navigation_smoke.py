@@ -174,6 +174,9 @@ def check_tuner():
 
     dialog = open_tuner()
     assert dialog.get_mapped()
+    theme = Gtk.IconTheme.get_for_display(dialog.get_display())
+    for page in dialog.stack.get_pages():
+        assert theme.has_icon(page.get_icon_name()), page.get_icon_name()
     assert dialog.split.get_show_sidebar()
     picker = dialog.controls["preferred"]
     picker.set_expanded(True)

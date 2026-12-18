@@ -200,7 +200,7 @@ class FeedTuner(Adw.Window):
         reset.connect("clicked", lambda *_: self._fill(DEFAULTS))
         group(interests).add(reset)
 
-        filters = page("Filters", "view-filter-symbolic")
+        filters = page("Filters", "tubefin-filter-symbolic")
         history = Adw.ComboRow(
             title="Hide watched videos",
             model=Gtk.StringList.new(["Off", "Finished in TubeFin", "Any watch history"]),
