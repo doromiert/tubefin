@@ -28,7 +28,7 @@ gi.require_version("GdkX11", "4.0")
 from gi.repository import GdkX11, GLib, Gtk  # noqa: F401
 
 from tubefin.application import TubeFinApplication
-from tubefin.models import JellyfinSession, MediaItem
+from tubefin.models import ChannelDetails, JellyfinSession, MediaItem
 from tubefin.widgets import ThumbnailLoader
 
 Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
@@ -158,6 +158,56 @@ def check_shared_grid():
     assert w.jellyfin_grid.flow.get_first_child().get_child().item.id == "folder"
     send(9, "browse-category")
     assert w.jellyfin_grid.flow.get_first_child().get_child().item.id == "episode"
+
+
+def check_channel():
+    url = "https://youtube.example/@channel"
+    videos = [MediaItem(str(i), f"Video {i}", source="youtube") for i in range(60)]
+    w.channel_grid.on_preview = None
+    w.subscriptions_grid.on_preview = None
+    w.channel_url = url
+    w._load_channel(1)
+    first = ChannelDetails("id", "Example", url, "Hello\nWorld", 12000,
+                           videos=videos[:1], continuation="2")
+    w._channel_loaded(first)
+    spin(160)
+    assert w.channel_loading and w.channel_more_spinner.get_visible()
+    assert w.channel_about.get_child().get_first_child().get_label() == "Hello World"
+    assert w.channel_subscriber_count.get_label() == "12K subscribers"
+    w.channel_about.emit("clicked")
+    spin()
+    about = next(win for win in Gtk.Window.list_toplevels()
+                 if win.get_title() == "About this channel")
+    assert about.get_mapped()
+    about.close()
+    w._channel_loaded(ChannelDetails("id", "Example", url, videos=videos[:48],
+                                     continuation="3"), 2)
+    spin()
+    assert len(w.channel_ids) == 48 and not w.channel_loading
+    assert w.current_channel.description == first.description
+    adjustment = w.channel_grid.scroller.get_vadjustment()
+    adjustment.set_value(adjustment.get_upper())
+    spin()
+    assert w.channel_loading and w.channel_page == 2
+    w._channel_error(ValueError("Test failure"), 3)
+    assert w.channel_grid.more.get_label() == "Try again"
+    w.channel_grid.more.emit("clicked")
+    assert w.channel_loading
+    w._channel_loaded(ChannelDetails("id", "Example", url, videos=videos[47:]), 3)
+    spin()
+    assert len(w.channel_ids) == 60 and not w.channel_grid.more.get_visible()
+    assert len(list(w.channel_grid.flow)) == 60
+    w._set_visible_page("subscriptions")
+    w._select_subscription_feed_channel("id", url, "Example")
+    w._subs_channel_loaded(w.subs_feed_generation, 1, True, first)
+    spin(150)
+    assert w.subs_about.get_visible() and w.subs_feed_loading
+    w._subs_channel_loaded(w.subs_feed_generation, 2, False,
+                           ChannelDetails("id", "Example", url, videos=videos[:25]))
+    assert len(w.subs_feed_items) == 25 and not w.subscriptions_grid.more.get_visible()
+    w._select_subscription_feed_channel("id", url, "Example")
+    assert w.subs_about.get_visible() and w.subs_channel.description == first.description
+    print("CHANNEL_DETAILS_AUTOFILL_SCROLL_RETRY_AND_SUBSCRIPTIONS_PASS", flush=True)
 
 
 def check_player():
@@ -315,6 +365,7 @@ try:
         spin(180)
         check_compact_search()
         check_navigation()
+        check_channel()
         check_shared_grid()
         check_player()
         check_queue()

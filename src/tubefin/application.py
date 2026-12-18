@@ -482,6 +482,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.comment_cursor: str | None = None
         self.comments_loading = False
         self.subscription_updates_loading = False
+        self.channel_ids: set[str] = set()
         self.channel_page = 1
         self.channel_loading = False
         self.channel_request_id = 0
@@ -1625,6 +1626,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.channel_more_spinner.set_visible(False)
         heading.append(self.channel_more_spinner)
         page.append(heading)
+        self.channel_about = self._channel_about_button()
+        page.append(self.channel_about)
         channel_filter_bar, self.channel_filter_buttons = self._build_filter_bar(
             [
                 ("videos", "Videos"),
@@ -1654,8 +1657,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
             on_mark_watched=self._mark_watched,
             on_share=self._share_item,
         )
-        self.channel_grid.scroller.get_vadjustment().connect(
-            "value-changed", self._channel_scroll_changed
+        self.channel_grid.enable_paging(
+            lambda: self._load_channel(self.channel_page + 1), self._channel_scroll_changed
         )
         page.append(self.channel_grid)
         return page
@@ -1700,6 +1703,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         )
         self.subs_rail_scroller.set_child(self.subs_rail)
         header.append(self.subs_rail_scroller)
+        self.subs_about = self._channel_about_button()
+        header.append(self.subs_about)
 
         page.append(header)
 
@@ -1716,8 +1721,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
             on_mark_watched=self._mark_watched,
             on_share=self._share_item,
         )
-        self.subscriptions_grid.scroller.get_vadjustment().connect(
-            "value-changed", self._subscriptions_feed_scrolled
+        self.subscriptions_grid.enable_paging(
+            lambda: self._load_subscriptions_feed(reset=False), self._subscriptions_feed_scrolled
         )
         page.append(self.subscriptions_grid)
         return page
@@ -1839,6 +1844,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
     def _select_subscription_feed_channel(
         self, channel_id: str, url: str, _title: str
     ) -> None:
+        self._stop_subs_more_spinner()
+        self.subs_channel = None
+        self.subs_about.set_visible(False)
         self.subs_feed_channel_id = channel_id
         self.subs_feed_channel_url = url
         self.subs_feed_loaded_once = True
@@ -1851,7 +1859,10 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.subs_feed_next = cached["next"]
             self.subs_feed_page = cached["page"]
             self.subs_feed_has_more = cached["has_more"]
+            self.subs_channel = cached.get("channel")
+            self._update_channel_about(self.subs_about, self.subs_channel)
             self.subscriptions_grid.set_items(self.subs_feed_items)
+            self.subscriptions_grid.paging_status(self.subs_feed_has_more)
             return
         self.subs_feed_items = []
         self.subs_feed_next = 1
@@ -1862,6 +1873,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
     def _store_subs_feed_cache(self) -> None:
         self.subs_feed_cache[self.subs_feed_channel_id or "__all__"] = {
+            "channel": self.subs_channel,
             "items": list(self.subs_feed_items),
             "next": self.subs_feed_next,
             "page": self.subs_feed_page,
@@ -1872,6 +1884,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if self.subs_feed_loading:
             return
         self.subs_feed_loading = True
+        self.subscriptions_grid.paging_status(not reset, loading=True)
         if not reset:
             self.subs_more_spinner.set_visible(True)
             self.subs_more_spinner.start()
@@ -1907,9 +1920,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         reset: bool,
         items: list[MediaItem],
     ) -> bool:
-        self._stop_subs_more_spinner()
         if generation != self.subs_feed_generation:
             return GLib.SOURCE_REMOVE
+        self._stop_subs_more_spinner()
         self.subs_feed_loading = False
         if reset and not items:
             self.subscriptions_grid.set_status(
@@ -1927,18 +1940,24 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.subscriptions_grid.append_items(items)
         self.subs_feed_next = start + len(items)
         self.subs_feed_has_more = len(items) >= page_size
+        self.subscriptions_grid.paging_status(self.subs_feed_has_more)
         self._store_subs_feed_cache()
         return GLib.SOURCE_REMOVE
 
     def _subs_channel_loaded(
         self, generation: int, page: int, reset: bool, channel: ChannelDetails
     ) -> bool:
-        self._stop_subs_more_spinner()
         if generation != self.subs_feed_generation:
             return GLib.SOURCE_REMOVE
+        self._stop_subs_more_spinner()
         self.subs_feed_loading = False
         self.subs_feed_page = page
-        self.subs_feed_has_more = channel.continuation is not None
+        if reset:
+            self.subs_channel = channel
+            self._update_channel_about(self.subs_about, channel)
+        seen = set() if reset else {item.id for item in self.subs_feed_items}
+        fresh = self._new_channel_items(channel.videos, seen)
+        self.subs_feed_has_more = bool(fresh and channel.continuation)
         if reset and not channel.videos:
             self.subscriptions_grid.set_status(
                 "avatar-default-symbolic",
@@ -1947,21 +1966,23 @@ class TubeFinWindow(Adw.ApplicationWindow):
             )
             return GLib.SOURCE_REMOVE
         if reset:
-            self.subs_feed_items = list(channel.videos)
-            self.subscriptions_grid.set_items(channel.videos)
+            self.subs_feed_items = fresh
+            self.subscriptions_grid.set_items(fresh)
         else:
-            self.subs_feed_items.extend(channel.videos)
-            self.subscriptions_grid.append_items(channel.videos)
+            self.subs_feed_items.extend(fresh)
+            self.subscriptions_grid.append_items(fresh)
+        self.subscriptions_grid.paging_status(self.subs_feed_has_more)
         self._store_subs_feed_cache()
         return GLib.SOURCE_REMOVE
 
     def _subs_feed_error(
         self, generation: int, reset: bool, error: Exception
     ) -> bool:
-        self._stop_subs_more_spinner()
         if generation != self.subs_feed_generation:
             return GLib.SOURCE_REMOVE
+        self._stop_subs_more_spinner()
         self.subs_feed_loading = False
+        self.subscriptions_grid.paging_status(not reset, failed=True)
         if reset:
             self._grid_error(self.subscriptions_grid, error)
         else:
@@ -1975,6 +1996,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
     def _subscriptions_feed_scrolled(self, adjustment: Gtk.Adjustment) -> None:
         if (
             self.subs_feed_has_more
+            and self.subscriptions_grid.scroller.get_mapped()
+            and adjustment.get_page_size() > 0
             and not self.subs_feed_loading
             and adjustment.get_value() + adjustment.get_page_size()
             >= adjustment.get_upper() - 320
@@ -6297,6 +6320,63 @@ class TubeFinWindow(Adw.ApplicationWindow):
         for tab, button in self.channel_filter_buttons.items():
             button.set_visible(tab == "videos" or tab not in empty)
 
+    @staticmethod
+    def _new_channel_items(items: list[MediaItem], seen: set[str]) -> list[MediaItem]:
+        fresh = []
+        for item in items:
+            if item.id and item.id not in seen:
+                seen.add(item.id)
+                fresh.append(item)
+        return fresh
+
+    def _channel_about_button(self) -> Gtk.Button:
+        button = Gtk.Button(visible=False, margin_start=12, margin_end=12)
+        button.add_css_class("flat")
+        button.set_tooltip_text("About this channel")
+        box = Gtk.Box(spacing=8)
+        preview = Gtk.Label(hexpand=True, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        preview.add_css_class("dim-label")
+        box.append(preview)
+        box.append(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+        button.set_child(box)
+        button.connect("clicked", self._show_channel_about)
+        return button
+
+    def _update_channel_about(self, button, channel):
+        button.set_visible(bool(channel))
+        if channel:
+            preview = " ".join(channel.description.split()) or "About this channel"
+            button.get_child().get_first_child().set_label(preview)
+
+    def _show_channel_about(self, button):
+        channel = self.current_channel if button is self.channel_about else self.subs_channel
+        if not channel:
+            return
+        window = Adw.Window(transient_for=self, modal=True, title="About this channel")
+        window.set_default_size(480, 420)
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_start(20)
+        box.set_margin_end(20)
+        box.set_margin_top(16)
+        box.set_margin_bottom(20)
+        for text, style in (
+            (channel.title, "title-2"),
+            (self._subscriber_count_label(channel.subscriber_count), "dim-label"),
+            (channel.description.strip() or "No description available.", "body"),
+            (channel.url, "dim-label"),
+        ):
+            if text:
+                label = Gtk.Label(label=text, xalign=0, wrap=True, selectable=True,
+                                  wrap_mode=Pango.WrapMode.WORD_CHAR)
+                label.add_css_class(style)
+                box.append(label)
+        scroller = Gtk.ScrolledWindow(child=box, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        toolbar.set_content(scroller)
+        window.set_content(toolbar)
+        window.present()
+
     def _load_channel(self, page: int, *, record: bool = True, tab: str = "videos") -> None:
         # Only pagination (page > 1) respects an in-flight load. A page-1 load
         # (e.g. a tab switch) supersedes any request already running so a stale
@@ -6306,7 +6386,17 @@ class TubeFinWindow(Adw.ApplicationWindow):
         channel_changed = self.channel_url != self.channel_open_url
         if page == 1:
             self._set_visible_page("channel", record=record, changed=channel_changed)
+        if page == 1:
+            self.channel_has_more = False
+            self.channel_ids.clear()
+            self.channel_grid.paging_status(False)
+            self.channel_grid.scroller.get_vadjustment().set_value(0)
         if page == 1 and channel_changed:
+            self.current_channel = None
+            self.channel_heading.set_label("Loading channel…")
+            self.channel_subscriber_count.set_visible(False)
+            self.channel_avatar.set_visible(False)
+            self.channel_about.set_visible(False)
             self.channel_open_url = self.channel_url
             self._set_channel_tab(tab)
             self._reset_channel_tab_visibility()
@@ -6324,6 +6414,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.channel_share.set_sensitive(False)
             self.channel_grid.set_loading("Loading channel…")
         else:
+            self.channel_grid.paging_status(True, loading=True)
             self.channel_more_spinner.set_visible(True)
             self.channel_more_spinner.start()
         url, tab = cache_key
@@ -6355,7 +6446,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self._set_channel_tab("videos")
             self._load_channel(1)
             return GLib.SOURCE_REMOVE
-        self.current_channel = channel
+        if page == 1:
+            self.current_channel = channel
+            self._update_channel_about(self.channel_about, channel)
         self.channel_share.set_sensitive(bool(channel.url))
         if page == 1 and self.channel_url and cache_result:
             self.channel_cache[(self.channel_url, self.channel_tab)] = (
@@ -6363,7 +6456,12 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 channel,
             )
         self.channel_page = page
-        self.channel_has_more = channel.continuation is not None
+        fresh = self._new_channel_items(channel.videos, self.channel_ids)
+        self.channel_has_more = bool(fresh and channel.continuation)
+        self.channel_grid.paging_status(self.channel_has_more)
+        if page > 1:
+            self.channel_grid.append_items(fresh)
+            return GLib.SOURCE_REMOVE
         self.channel_heading.set_label(channel.title)
         self.channel_subscriber_count.set_label(
             self._subscriber_count_label(channel.subscriber_count)
@@ -6376,10 +6474,10 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 lambda path: self._set_channel_avatar(channel.id, path),
             )
         self._refresh_channel_subscription_controls()
-        if page == 1:
-            self.channel_grid.set_items(channel.videos)
+        if fresh:
+            self.channel_grid.set_items(fresh)
         else:
-            self.channel_grid.append_items(channel.videos)
+            self.channel_grid.set_status("avatar-default-symbolic", "No videos", channel.title)
         if self._visible_page_name() == "channel":
             self.window_title.set_title(channel.title)
             self.window_title.set_subtitle("YouTube channel")
@@ -6408,12 +6506,15 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if page == 1:
             self._grid_error(self.channel_grid, error)
         else:
+            self.channel_grid.paging_status(True, failed=True)
             self.toast_overlay.add_toast(Adw.Toast(title=str(error)))
         return GLib.SOURCE_REMOVE
 
     def _channel_scroll_changed(self, adjustment: Gtk.Adjustment) -> None:
         if (
             self.channel_has_more
+            and self.channel_grid.scroller.get_mapped()
+            and adjustment.get_page_size() > 0
             and not self.channel_loading
             and adjustment.get_value() + adjustment.get_page_size()
             >= adjustment.get_upper() - 320

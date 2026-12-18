@@ -115,6 +115,14 @@ positions exist, the toast offers the furthest one. Playback starts at the begin
 unless you choose Resume. Videos are automatically
 marked fully watched only at their end.
 
+### Browsing channels
+
+Select the description below a channel’s name to read the full text and copy
+the channel URL. The same preview appears when you pick a creator in
+Subscriptions. TubeFin loads more videos as you approach the bottom, including
+when the first page fits on screen. Use **Load more** at the bottom to advance
+manually, or **Try again** if a request fails.
+
 ### Home recommendations and reload
 
 Use the eye button beside a section heading to hide the whole section. You can

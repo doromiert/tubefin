@@ -244,6 +244,24 @@ class YouTubeServiceTests(unittest.TestCase):
             [("en", True), ("ru", False)],
         )
 
+    def test_channel_paging_preserves_description_and_lookahead(self):
+        service = YouTubeService()
+        def extract(*args):
+            start = int(args[args.index("--playlist-start") + 1])
+            end = int(args[args.index("--playlist-end") + 1])
+            return {
+                "channel": "Example", "channel_id": "id", "description": "About us",
+                "channel_follower_count": 1234,
+                "thumbnails": [{"url": "https://example.test/avatar"}],
+                "entries": [{"id": str(i)} for i in range(start, min(end + 1, 49))],
+            }
+        service._run = extract
+        first, second = [service.channel("https://example.test/@name", page=p) for p in (1, 2)]
+        self.assertEqual((first.description, first.subscriber_count), ("About us", 1234))
+        self.assertEqual(first.continuation, "2")
+        self.assertIsNone(second.continuation)
+        self.assertEqual([int(v.id) for v in first.videos + second.videos], list(range(1, 49)))
+
     def test_channel_latest_maps_first_video_without_loading_channel_artwork(self) -> None:
         service = YouTubeService("firefox")
         service._run = Mock(  # type: ignore[method-assign]

@@ -618,7 +618,41 @@ class MediaGrid(Gtk.Box):
         self.flow.set_max_children_per_line(20)
         self.flow.set_column_spacing(10)
         self.flow.set_row_spacing(14)
+        self.grid_clamp = clamp
         clamp.set_child(self.flow)
+
+    def enable_paging(self, load_more: Callable, scrolled: Callable) -> None:
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.grid_clamp.set_child(None)
+        content.append(self.flow)
+        self.more = Gtk.Button(label="Load more", halign=Gtk.Align.CENTER, visible=False)
+        self.more.connect("clicked", lambda *_: load_more())
+        content.append(self.more)
+        self.grid_clamp.set_child(content)
+        adjustment = self.scroller.get_vadjustment()
+        adjustment.connect("value-changed", scrolled)
+        # A large viewport can fit the first page without any scrolling.
+        # Wait until allocation finishes before checking the new bottom.
+        self.pending_page_check = False
+
+        def check():
+            self.pending_page_check = False
+            if self.scroller.get_mapped() and self.more.get_sensitive():
+                scrolled(adjustment)
+            return GLib.SOURCE_REMOVE
+
+        def schedule(*_):
+            if not self.pending_page_check:
+                self.pending_page_check = True
+                GLib.idle_add(check)
+
+        adjustment.connect("changed", schedule)
+        self.scroller.connect("map", schedule)
+
+    def paging_status(self, more: bool, *, loading=False, failed=False) -> None:
+        self.more.set_visible(more)
+        self.more.set_sensitive(not loading)
+        self.more.set_label("Loading…" if loading else "Try again" if failed else "Load more")
 
     def set_loading(self, title: str = "Loading…") -> None:
         self.status.set_icon_name("content-loading-symbolic")
