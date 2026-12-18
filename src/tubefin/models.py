@@ -33,8 +33,8 @@ class MediaItem:
         return self.publication_badge[0]
 
     @property
-    def publication_badge(self) -> tuple[str, bool]:
-        """Return the date label and whether the feed supplied only an estimate."""
+    def publication_date(self) -> tuple[date | None, bool]:
+        """Return the publication day and whether it is estimated."""
         for key in ("upload_date", "release_date", "PremiereDate"):
             raw = str(self.payload.get(key) or "").strip()
             if not raw:
@@ -43,7 +43,7 @@ class MediaItem:
                 published = date.fromisoformat(raw[:10])
             except ValueError:
                 continue
-            return f"{published.day} {published:%b %Y}", False
+            return published, False
         for key in ("release_timestamp", "timestamp"):
             stamp = self.payload.get(key)
             if not stamp:
@@ -52,7 +52,14 @@ class MediaItem:
                 published = datetime.fromtimestamp(float(stamp), UTC).date()
             except (TypeError, ValueError, OverflowError, OSError):
                 continue
-            return f"{published.day} {published:%b %Y}", key == "timestamp"
+            return published, key == "timestamp"
+        return None, False
+
+    @property
+    def publication_badge(self) -> tuple[str, bool]:
+        published, estimated = self.publication_date
+        if published:
+            return f"{published.day} {published:%b %Y}", estimated
         year = str(self.payload.get("ProductionYear") or "")
         return (year if len(year) == 4 and year.isdigit() else ""), False
 

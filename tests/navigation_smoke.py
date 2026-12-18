@@ -160,6 +160,45 @@ def check_shared_grid():
     assert w.jellyfin_grid.flow.get_first_child().get_child().item.id == "episode"
 
 
+def check_tuner():
+    w.feed_sample = [
+        MediaItem("a", "Travel", "A", source="youtube", duration_seconds=900),
+        MediaItem("b", "Robotics", "B", source="youtube", duration_seconds=600),
+        MediaItem("c", "Robotics", "C", source="youtube", duration_seconds=2400),
+    ]
+    def open_tuner():
+        w.lookup_action("tune-recommendations").activate(None)
+        spin(120)
+        return next(win for win in Gtk.Window.list_toplevels()
+                    if win.get_title() == "Tune Recommendations" and win.get_visible())
+
+    dialog = open_tuner()
+    assert dialog.get_mapped()
+    assert dialog.controls["personalize"].get_active()
+    dialog.controls["personalize"].set_active(False)
+    assert not dialog.discovery_row.get_sensitive()
+    dialog.controls["personalize"].set_active(True)
+    dialog.controls["prompt"].set_text("Only robotics under 30 minutes, hide watched")
+    dialog.interpret.emit("clicked")
+    assert dialog.controls["preferred"].get_text() == "robotics"
+    assert dialog.controls["history"].get_selected() == 2
+    assert "1 of 3" in dialog.summary.get_label(), dialog.summary.get_label()
+    dialog.controls["min_minutes"].set_value(50)
+    spin(120)
+    assert not dialog.apply.get_sensitive()
+    dialog.close()
+    assert not w.feed_preferences.options["preferred"]
+    dialog = open_tuner()
+    dialog.controls["preferred"].set_text("robotics")
+    dialog.controls["youtube_weight"].set_value(0)
+    spin(130)
+    assert "Robotics" in dialog.preview[0].get_label()
+    dialog.apply.emit("clicked")
+    assert w.feed_preferences.options["preferred"] == "robotics"
+    assert w.feed_preferences.options["youtube_weight"] == 0
+    print("TUNER_PROMPT_FILTER_PREVIEW_CANCEL_APPLY_PASS", flush=True)
+
+
 def check_channel():
     url = "https://youtube.example/@channel"
     videos = [MediaItem(str(i), f"Video {i}", source="youtube") for i in range(60)]
@@ -365,6 +404,7 @@ try:
         spin(180)
         check_compact_search()
         check_navigation()
+        check_tuner()
         check_channel()
         check_shared_grid()
         check_player()

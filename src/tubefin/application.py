@@ -515,6 +515,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.subs_rail_tiles: dict[str, Gtk.Widget] = {}
         self.recommendation_shelf: SectionShelf | None = None
         self.recommendation_items: list[MediaItem] = []
+        self.feed_sample: list[MediaItem] = []
         self.recommendation_seen_ids: set[str] = set()
         self.recommendation_loading = False
         self.recommendation_misses = 0
@@ -579,6 +580,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         customize = Gio.SimpleAction.new("customize-home", None)
         customize.connect("activate", self._customize_home)
         self.add_action(customize)
+        tune = Gio.SimpleAction.new("tune-recommendations", None)
+        tune.connect("activate", self._open_feed_tuner)
+        self.add_action(tune)
         resume_action = Gio.SimpleAction.new("resume-playback", None)
         resume_action.connect("activate", lambda *_: self._resume_playback())
         self.add_action(resume_action)
@@ -767,6 +771,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         menu = Gio.Menu()
         menu.append("About TubeFin", "app.about")
         menu.append("Keyboard Shortcuts", "win.shortcuts")
+        menu.append("Tune Recommendations…", "win.tune-recommendations")
         menu.append("Customize Home…", "win.customize-home")
         menu.append("Settings", "win.settings")
         watch = Gio.Menu()
@@ -3956,6 +3961,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.recommendation_shelf = None
         self.recommendation_items = []
         self.recommendation_seen_ids.clear()
+        self.feed_sample = []
         self.feed_preferences.passed.clear()
         self.recommendation_loading = False
         self.recommendation_misses = 0
@@ -4267,6 +4273,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         # discarding the scroll position or bringing back dismissed videos.
         if exhausted:
             self.recommendation_feed = None
+        if not self.feed_sample and items:
+            self.feed_sample = list({item.id: item for item in items[:108] if item.id}.values())
         fresh = []
         for item in items:
             if (
@@ -11505,6 +11513,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
             description="Choose which sections appear on Home. Drag the rows to reorder them.",
         )
         self.home_order_rows: list[Adw.SwitchRow] = []
+        tune = Gtk.Button(label="Tune Recommendations…")
+        tune.connect("clicked", self._open_feed_tuner)
+        self.home_order_group.set_header_suffix(tune)
         content.append(self.home_order_group)
         self._rebuild_home_order_settings()
 
@@ -11542,6 +11553,36 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self._refresh_accounts()
         window.present()
 
+    def _open_feed_tuner(self, *_args):
+        from tubefin.feed_tuner import FeedTuner
+
+        parent = self.settings_window or self
+
+        def apply(options):
+            if options == self.feed_preferences.options:
+                return
+            self.feed_preferences.options.update(options)
+            if self.settings_window:
+                # The settings window applies its changes together on close.
+                for key, row in self.feed_rows.items():
+                    if isinstance(row, Adw.ComboRow):
+                        row.set_selected(options[key])
+                    elif isinstance(row, Adw.SwitchRow):
+                        row.set_active(options[key])
+                    else:
+                        row.set_text(options[key])
+            else:
+                self._apply_feed_settings()
+
+        FeedTuner(parent, self.feed_preferences, self.feed_sample, apply).present()
+
+    def _apply_feed_settings(self):
+        self._save_feed()
+        if self.youtube_browser_session and "recommendations" not in self.hidden_home_sections:
+            self._prune_feed()
+            self._cancel_home_reload()
+            self._refresh_home()
+
     def _feed_settings(self) -> Adw.PreferencesGroup:
         feed = self.feed_preferences
         self.original_feed_options = feed.options.copy()
@@ -11551,6 +11592,13 @@ class TubeFinWindow(Adw.ApplicationWindow):
             description="Applies to Recommended on Home when you close Settings. "
                         "Continue Watching and search stay available.",
         )
+
+        self.feed_rows = {}
+        tune = Adw.ActionRow(title="Tune Recommendations…", activatable=True,
+                             subtitle="Describe your feed, adjust ranking and preview results.")
+        tune.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+        tune.connect("activated", self._open_feed_tuner)
+        group.add(tune)
 
         def changed(row, _prop, key):
             if isinstance(row, Adw.ComboRow):
@@ -11562,6 +11610,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
         def combo(key, title, labels):
             row = Adw.ComboRow(title=title, model=Gtk.StringList.new(labels))
+            self.feed_rows[key] = row
             row.set_selected(feed.options[key])
             row.connect("notify::selected", changed, key)
             group.add(row)
@@ -11579,6 +11628,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
              "TubeFin always hides dismissed videos locally."),
         ):
             row = Adw.SwitchRow(title=title, subtitle=hint, active=feed.options[key])
+            self.feed_rows[key] = row
             row.connect("notify::active", changed, key)
             if key == "personalize":
                 learning = row
@@ -11586,6 +11636,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 learning.bind_property("active", row, "sensitive", GObject.BindingFlags.SYNC_CREATE)
             group.add(row)
         terms = Adw.EntryRow(title="Hide title phrases, separated by commas")
+        self.feed_rows["keywords"] = terms
         terms.set_text(feed.options["keywords"])
         terms.connect("notify::text", changed, "keywords")
         group.add(terms)
@@ -12017,11 +12068,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if not self.clearing_all_data and (
             self.feed_reset or self.original_feed_options != self.feed_preferences.options
         ):
-            self._save_feed()
-            if self.youtube_browser_session and "recommendations" not in self.hidden_home_sections:
-                self._prune_feed()
-                self._cancel_home_reload()
-                self._refresh_home()
+            self._apply_feed_settings()
         return False
 
     def _connection_closed(self, *_args: object) -> bool:

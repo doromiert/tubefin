@@ -133,20 +133,38 @@ section has content to show, it expands and its heading disappears.
 Video tiles on Home, channels, and search pages show the publication date in the lower left of the thumbnail
 when available. Hover over the date to see whether it is an estimate.
 
-Open **Settings → YouTube recommendations** to tune the signed-in Recommended
-section. By default it hides every video in local or synced YouTube history,
+Open **☰ → Tune Recommendations…** to adjust the signed-in Recommended section.
+Try “Show me Linux and robotics under 30 minutes from the last week, no politics,
+hide watched”. Choose **Read prompt**, review the fields and select **Apply**.
+The local parser recognizes simple English phrases. It updates the fields it
+recognizes, leaving other settings in place. Reset tuning for a fresh start.
+The prompt stays on the device. TubeFin ranks videos supplied by YouTube, so
+a topic with no candidates may have no matches.
+
+Use **Show more of** or **Show less of** for comma-separated title phrases.
+Favorite channels match exact names or available handles. Choose **Only show
+preferred topics or channels** to require at least one match. Duration and
+age limits exclude videos with missing metadata. The preview shows the top
+three matches in a sample from Home. Reloading can bring different candidates.
+
+The eight sliders adjust the influence of YouTube’s order, topic preferences,
+favorite channels, recent uploads, learned interests, discovery, channel
+variety and skipped videos. A weight of zero disables that ranking signal.
+Filters still apply. The same editor is available from **Customize Home…**.
+
+By default TubeFin hides every video in local or synced YouTube history,
 including partial plays. Choose **Finished in TubeFin** for the 90% threshold,
 end of playback or manually marked videos, or **Off** to allow repeats.
 Continue Watching and search remain available. History sync can only supply
 the entries YouTube returns. TubeFin remembers observed IDs beyond the 500
 entries kept for resume.
 
-TubeFin ranks batches of 72 videos by default. Change the batch size to 36 or
+TubeFin ranks batches of 72 videos by default. In **Settings → YouTube
+recommendations**, change the batch size to 36 or
 108 to trade loading time for more candidates. You can independently mix
 channels, lower videos scrolled past on two separate feeds, and learn from
 finished and dismissed videos. Discovery uses shared title words to bring up
-unfamiliar channels. Turn off learning, mixing and repeat reduction to keep
-YouTube’s order. Enter comma-separated phrases to hide matching titles.
+unfamiliar channels. To keep YouTube’s order, set all other weights to zero. Enter comma-separated phrases to hide matching titles.
 
 Use the card menu to hide a channel locally or choose **Not interested**.
 Dismissals persist even if YouTube rejects feedback. Sending that feedback
