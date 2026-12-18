@@ -336,6 +336,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.player_settings["preferred_audio_language"]
         )
         self.youtube_browser_session: YouTubeBrowserSession | None = None
+        self.youtube_check_id = 0
         self.youtube_browser_checking = bool(self.youtube.browser)
         self.youtube_browser_error = ""
         self.jellyfin = JellyfinService(self.config.load_session())
@@ -994,10 +995,11 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.recommendation_issue_label.add_css_class("dim-label")
         retry.append(self.recommendation_issue_label)
         self.recommendation_retry = Gtk.Button(label="Try Again")
-        self.recommendation_retry.connect(
-            "clicked", lambda *_: self._load_more_recommendations(retry=True)
-        )
+        self.recommendation_retry.connect("clicked", self._retry_recommendations)
+        self.home_sign_in = Gtk.Button(label="Sign In")
+        self.home_sign_in.connect("clicked", lambda *_: self._open_youtube_sign_in())
         retry.append(self.recommendation_retry)
+        retry.append(self.home_sign_in)
         self.home_footer.add_named(retry, "retry")
         content.append(self.home_footer)
         signed_out.connect("notify::visible", lambda *_: self._sync_home_visibility())
@@ -2107,7 +2109,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             on_state_changed=self._player_state_changed,
             default_caption_language=self.default_caption_language,
             default_audio_language=self.preferred_audio_language,
-            youtube_cookie_file=str(self.youtube.cookie_file),
+            youtube_cookie_file=str(self.youtube.player_cookies),
             pointer_area=stage,
         )
         stage.set_child(self.mpv_player)
@@ -3700,9 +3702,25 @@ class TubeFinWindow(Adw.ApplicationWindow):
             box.remove(child)
             child = following
 
+    def _retry_recommendations(self, *_args) -> None:
+        if self.youtube_browser_session:
+            self._load_more_recommendations(retry=True)
+        elif self.youtube.browser:
+            self._verify_youtube_browser_session()
+        else:
+            self._open_youtube_sign_in()
+
     def _refresh_home(self, *, pulled: bool = False) -> None:
         if self.home_pull_refreshing:
             return
+        if (
+            self.youtube.browser and not self.youtube_browser_session
+            and "recommendations" not in self.hidden_home_sections
+            and not self.youtube_browser_checking
+        ):
+            self._verify_youtube_browser_session()
+            if not self.home_sections.get_visible():
+                return
         self.home_reload_serial += 1
         serial = self.home_reload_serial
         self.home_pull_refreshing = True
@@ -3872,10 +3890,22 @@ class TubeFinWindow(Adw.ApplicationWindow):
         show_recommendations = "recommendations" not in self.hidden_home_sections
         recommendations = self.recommendation_loading and show_recommendations
         issue = self.recommendation_issue if show_recommendations else ""
-        loading = recommendations or bool(self.pending_home_sections - self.hidden_home_sections)
-        self.home_loading_label.set_label(
-            "Loading more videos…" if recommendations and visible else "Loading Home…"
+        needs_account = (
+            show_recommendations and not self.youtube_browser_session
+            and not self._jellyfin_syncplay_active()
         )
+        checking = needs_account and self.youtube_browser_checking
+        failed = needs_account and not checking and bool(self.youtube_browser_error)
+        if failed:
+            issue = "Couldn’t verify YouTube"
+        self.home_sign_in.set_visible(failed)
+        self.recommendation_issue_label.set_wrap(True)
+        self.recommendation_issue_label.set_tooltip_text(self.youtube_browser_error or None)
+        loading = checking or recommendations or bool(
+            self.pending_home_sections - self.hidden_home_sections
+        )
+        message = "Loading more videos…" if recommendations and visible else "Loading Home…"
+        self.home_loading_label.set_label("Checking YouTube…" if checking else message)
         self.recommendation_issue_label.set_label(issue)
         footer = "retry" if issue else "loading" if loading else "idle"
         self.home_footer.set_visible_child_name(footer)
@@ -3934,6 +3964,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
             self.active_oauth_account
             or (self.jellyfin.session and not self._synctube_active())
             or self.youtube_browser_session
+            or self.youtube_browser_checking
         )
         self.home_signed_out.set_visible(not signed_in)
         self._sync_home_visibility()
@@ -11879,6 +11910,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
             try:
                 source.clear_finish(result)
                 self.youtube.cookie_file.unlink(missing_ok=True)
+                self.youtube.player_cookies.unlink(missing_ok=True)
+                self.youtube_check_id += 1
             except (GLib.Error, OSError) as error:
                 self.toast_overlay.add_toast(Adw.Toast(title=f"Could not sign out: {error}"))
                 return
@@ -11896,14 +11929,20 @@ class TubeFinWindow(Adw.ApplicationWindow):
         manager.clear(WebKit.WebsiteDataTypes.ALL, 0, None, cleared)
 
     def _verify_youtube_browser_session(self, *, wait: bool = False) -> None:
+        self.youtube_check_id += 1
+        check_id = self.youtube_check_id
         self.youtube_browser_checking = True
+        self.youtube_browser_error = ""
+        self._sync_home_visibility()
         operation = (
             self.youtube.wait_for_browser_session if wait else self.youtube.browser_session
         )
         run_async(
             operation,
-            self._youtube_browser_connected,
-            lambda error: self._youtube_browser_failed(error, notify=wait),
+            lambda session: self._youtube_browser_connected(session)
+            if check_id == self.youtube_check_id else GLib.SOURCE_REMOVE,
+            lambda error: self._youtube_browser_failed(error, notify=wait)
+            if check_id == self.youtube_check_id else GLib.SOURCE_REMOVE,
         )
 
     def _youtube_browser_connected(self, session: YouTubeBrowserSession) -> bool:
@@ -11923,8 +11962,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         # Preserve the already-rendered Home shelves and scroll position. The
         # newly available personalized feed is appended to that cached view.
         self.home_signed_out.set_visible(False)
-        if not self.active_oauth_account:
-            self._load_more_recommendations()
+        self._sync_home_visibility()
+        self._load_more_recommendations(retry=True)
         self._sync_online_subscriptions()
         self._sync_online_history()
         return GLib.SOURCE_REMOVE
@@ -11948,6 +11987,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 or (self.jellyfin.session and not self._synctube_active())
             )
         )
+        self._sync_home_visibility()
         return GLib.SOURCE_REMOVE
 
     def _youtube_connection_status(self) -> str:

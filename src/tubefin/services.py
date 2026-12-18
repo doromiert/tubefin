@@ -133,6 +133,9 @@ class YouTubeService:
             "# Netscape HTTP Cookie File\n", encoding="utf-8"
         )
         self.cookie_snapshot_path.chmod(0o600)
+        # mpv's yt-dlp hook writes back to its cookie path on exit. Give it
+        # a disposable file and refresh it only after account verification.
+        self.player_cookies = self.cookie_snapshot_path.with_name("player.txt")
         self.cookie_snapshot_lock = threading.Lock()
         self.cookie_snapshot_ready = False
         self.cookie_snapshot_browser = ""
@@ -254,13 +257,17 @@ class YouTubeService:
     def _run(self, *arguments: str, authenticated: bool = True) -> dict[str, Any]:
         if not self.executable:
             raise ServiceError("yt-dlp is not installed. Run TubeFin through Nix to include it.")
+        session_copy = None
         snapshot_owner = False
         browser_arguments: list[str] = []
         if not authenticated:
             pass
         elif self.cookie_file is not None:
             if self.cookie_file.exists():
-                browser_arguments = ["--cookies", str(self.cookie_file)]
+                # yt-dlp saves its cookie jar even on failed requests. Concurrent
+                # requests must never share the durable WebKit export.
+                session_copy = self._export_browser_cookies()
+                browser_arguments = ["--cookies", session_copy]
         elif self.browser:
             self.cookie_snapshot_lock.acquire()
             if self.cookie_snapshot_browser != self.browser:
@@ -308,6 +315,8 @@ class YouTubeService:
         except subprocess.TimeoutExpired as error:
             raise ServiceError("YouTube took too long to respond.") from error
         finally:
+            if session_copy:
+                Path(session_copy).unlink(missing_ok=True)
             if snapshot_owner:
                 with suppress(OSError):
                     self.cookie_snapshot_ready = (
@@ -599,6 +608,8 @@ class YouTubeService:
                 f"YouTube is not signed in through {self.browser.title()}. "
                 "Sign in on the website, then try again."
             )
+        if self.cookie_file and self.cookie_file.exists():
+            shutil.copyfile(self.cookie_file, self.player_cookies)
         return YouTubeBrowserSession(
             browser=self.browser,
             channel_id=channel_id,
@@ -1561,12 +1572,18 @@ class YouTubeService:
             "skip_download": True,
             "socket_timeout": 10,
         }
+        session_copy = None
         if self.cookie_file is not None and self.cookie_file.exists():
-            options["cookiefile"] = str(self.cookie_file)
+            session_copy = self._export_browser_cookies()
+            options["cookiefile"] = session_copy
         elif self.browser and self.cookie_snapshot_ready:
             options["cookiefile"] = str(self.cookie_snapshot_path)
-        with yt_dlp.YoutubeDL(options) as resolver:
-            data = resolver.extract_info(video_url, download=False)
+        try:
+            with yt_dlp.YoutubeDL(options) as resolver:
+                data = resolver.extract_info(video_url, download=False)
+        finally:
+            if session_copy:
+                Path(session_copy).unlink(missing_ok=True)
         return data if isinstance(data, dict) else None
 
     def _resolve_fast_in_process(

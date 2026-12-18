@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -254,7 +255,7 @@ class DownloadManager:
             self._notify(record)
 
     def _download(self, record_id: str, captions: bool) -> None:
-        with self._semaphore:
+        with self._semaphore, tempfile.TemporaryDirectory(prefix="tubefin-download-") as work:
             if self._shutdown:
                 return
             record = self.library.get(record_id)
@@ -285,7 +286,9 @@ class DownloadManager:
                 template,
             ]
             if self.cookie_file is not None and self.cookie_file.exists():
-                arguments[1:1] = ["--cookies", str(self.cookie_file)]
+                snapshot = Path(work) / "cookies.txt"
+                shutil.copyfile(self.cookie_file, snapshot)
+                arguments[1:1] = ["--cookies", str(snapshot)]
             elif self.browser:
                 arguments[1:1] = ["--cookies-from-browser", self.browser]
             selected_audio = [track for track in record.audio_tracks if track]

@@ -120,6 +120,33 @@ class YouTubeServiceTests(unittest.TestCase):
             ["--cookies-from-browser", "firefox"],
         )
 
+    def test_resolver_cannot_overwrite_saved_youtube_session(self):
+        with tempfile.TemporaryDirectory() as root:
+            jar = Path(root) / "cookies.txt"
+            jar.write_text("original")
+            service = YouTubeService(cookie_file=jar)
+            service.executable = "yt-dlp"
+            copies = []
+
+            def resolve(command, **_kwargs):
+                path = Path(command[command.index("--cookies") + 1])
+                self.assertNotEqual(path, jar)
+                self.assertEqual(path.read_text(), "original")
+                copies.append(path)
+                path.write_text("changed")
+                return SimpleNamespace(returncode=0, stdout=json.dumps({
+                    "id": "LL", "channel": "Example", "channel_id": "id",
+                }))
+
+            with patch("tubefin.services.subprocess.run", side_effect=resolve):
+                service.browser_session()
+                service.player_cookies.write_text("changed")
+                service.browser_session()
+            self.assertEqual(service.player_cookies.read_text(), "original")
+            self.assertEqual(jar.read_text(), "original")
+            self.assertNotEqual(*copies)
+            self.assertTrue(all(not path.exists() for path in copies))
+
     def test_browser_session_verifies_and_returns_identity(self) -> None:
         service = YouTubeService("firefox")
         service._run = lambda *_args: {  # type: ignore[method-assign]

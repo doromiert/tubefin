@@ -76,6 +76,31 @@ def setup(*_):
     global w
     w = app.window
     w.toast_overlay.add_toast = toasts.append
+    # Only Recommended enabled and Jellyfin connected used to leave a false
+    # empty state on screen while the cookie check ran or when it failed.
+    hidden = w.hidden_home_sections
+    w.hidden_home_sections = set(w.home_section_order) - {"recommendations"}
+    with (
+        patch.object(w.jellyfin, "session", Mock()),
+        patch.object(w.youtube, "browser", "tubefin"),
+        patch("tubefin.application.run_async") as dispatch,
+    ):
+        w.youtube_browser_checking = True
+        w._load_home_sections()
+        assert not w.home_empty.get_visible() and w.recommendation_spinner.get_spinning()
+        w._youtube_browser_failed(ValueError("expired"), notify=False)
+        assert not w.home_empty.get_visible() and w.home_sign_in.get_visible()
+        assert w.home_footer.get_visible_child_name() == "retry"
+        w.recommendation_retry.emit("clicked")
+        assert w.recommendation_spinner.get_spinning()
+        assert dispatch.call_args.args[0] == w.youtube.browser_session
+        dispatch.call_args.args[2](ValueError("expired"))
+        w._refresh_home()
+        assert w.youtube_browser_checking and w.recommendation_spinner.get_spinning()
+        with patch.object(w, "_sync_online_subscriptions"), patch.object(w, "_sync_online_history"):
+            dispatch.call_args.args[1](YouTubeBrowserSession("tubefin", "fixture", "Test"))
+        assert w.recommendation_loading and not w.home_sign_in.get_visible()
+    w.hidden_home_sections = hidden
     w.youtube_browser_session = YouTubeBrowserSession("tubefin", "fixture", "Test")
     w.home_signed_out.set_visible(False)
     w.youtube.channel_avatar = lambda _: None
