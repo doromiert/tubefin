@@ -186,6 +186,21 @@ To refresh Home, stop at the top and scroll upward again, press Ctrl+R, or
 use the refresh button. The current feed and position stay in place until the
 replacement is ready. Choose **Cancel** to keep browsing the current feed.
 
+### YouTube playback recovery
+
+If a stream fails in mpv, TubeFin requests a fresh stream once and resumes at
+the last playback position. If YouTube rejects the streams or startup takes
+more than about 12 seconds, TubeFin can open the official YouTube watch page
+in a separate window using the same TubeFin sign-in. In the background or
+during synchronized playback, choose **Play in YouTube** manually. You can also
+right-click the video and choose **Play in YouTube** at any time.
+
+The web player uses YouTube’s controls, ads and account restrictions. Native
+queue controls, synchronized playback and SponsorBlock apply only to mpv.
+Close the web window to return to TubeFin, or choose **Open in browser** in
+its header if the site needs a different browser. Starting another video
+closes the web player. Press **Ctrl+Alt+Shift+D** for recent load diagnostics.
+
 ### Resolution and HDR
 
 Automatic quality uses the physical pixel height of the monitor containing the

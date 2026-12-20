@@ -961,7 +961,14 @@ class MpvPlayer(Gtk.Box):
             if data.reason == mpv.MpvEventEndFile.ERROR:
                 message = mpv.ErrorCode.exception_for_ec(data.error)
                 message = str(message or "unknown playback error")
-                GLib.idle_add(self.on_error, message)
+                generation = self.submitted_generation
+
+                def report() -> bool:
+                    if generation == self.load_generation and self.should_play:
+                        self.on_error(message)
+                    return GLib.SOURCE_REMOVE
+
+                GLib.idle_add(report)
 
         @self.player.property_observer("pause")
         def pause_changed(_name: str, paused: bool) -> None:

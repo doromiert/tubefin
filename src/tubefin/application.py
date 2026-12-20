@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import shutil
 import threading
 import time
@@ -458,6 +459,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.resolved_stream_inflight: dict[str, threading.Event] = {}
         self.resolved_stream_lock = threading.Lock()
         self.playback_request = 0
+        self.playback_timeout = 0
+        self.web_player = None
         self.playback_load_traces: list[PlaybackLoadTrace] = []
         self.playback_load_trace_lock = threading.Lock()
         self.playback_load_window: Adw.Window | None = None
@@ -465,8 +468,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.playback_load_list: Gtk.ListBox | None = None
         self.playback_load_refresh_source = 0
         self.playback_enrichment_item_id = ""
-        self.playback_fast_path_item_id = ""
-        self.playback_fast_retry_item_id = ""
+        self.playback_retry_item_id = ""
         self.playback_race_item_id = ""
         self.playback_race_winner = ""
         self.playback_race_pending: set[str] = set()
@@ -2201,6 +2203,12 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.player_status.set_wrap(True)
         self.player_status.set_max_width_chars(60)
         player_status_box.append(self.player_status)
+        self.web_play_button = Gtk.Button(
+            label="Play in YouTube", visible=False, halign=Gtk.Align.CENTER,
+            css_classes=["pill", "suggested-action"],
+        )
+        self.web_play_button.connect("clicked", self._open_web_player)
+        player_status_box.append(self.web_play_button)
         stage.add_overlay(player_status_box)
         self.player_status_box = player_status_box
         self.player_video_frame = Gtk.AspectFrame(
@@ -2805,6 +2813,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         )
         actions.add_action(loop)
         playback.append("Loop Video", "video.loop")
+        if item.source == "youtube":
+            action(playback, "youtube", "Play in YouTube", self._open_web_player)
         model.append_section(None, playback)
 
         links = Gio.Menu()
@@ -7770,12 +7780,15 @@ class TubeFinWindow(Adw.ApplicationWindow):
             slowest = max(completed, key=lambda segment: segment[2] or 0, default=None)
             finished = (
                 marks.get("first_playback")
+                or marks.get("web_player")
                 or marks.get("failed")
                 or marks.get("cancelled")
             )
             elapsed = max(0.0, (finished or now) - trace.started_at)
             status = (
-                f"Failed · {trace.error}"
+                "Opened YouTube player"
+                if "web_player" in marks
+                else f"Failed · {trace.error}"
                 if trace.error
                 else "Playing"
                 if "first_playback" in marks
@@ -7998,6 +8011,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 ),
             )
             return
+        if item.source == "youtube":
+            self._watch_youtube_start(request_id)
         self._mark_playback_load(request_id, route="Resolve + played cache")
         self._mark_playback_load(request_id, "worker_queued")
         run_async(
@@ -8672,14 +8687,6 @@ class TubeFinWindow(Adw.ApplicationWindow):
         else:
             url = stream
             default_label = "Auto"
-        self.playback_fast_path_item_id = (
-            item.id
-            if item.source == "youtube"
-            and isinstance(stream, ResolvedStream)
-            and not stream.variants
-            and default_label != "Local download"
-            else ""
-        )
         self._mark_playback_load(
             request_id,
             "mpv_load",
@@ -8732,6 +8739,8 @@ class TubeFinWindow(Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def _mpv_ready(self) -> None:
+        self._cancel_playback_timeout()
+        self.web_play_button.set_visible(False)
         if (
             self.current_item
             and self.playback_race_item_id == self.current_item.id
@@ -8890,43 +8899,72 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.sponsor_undo_position = 0.0
         self.sponsor_undo_item_id = ""
 
-    def _mpv_error(self, message: str) -> None:
-        if self._retry_failed_fast_path(message):
-            return
-        self._mark_playback_load(
-            self.playback_request,
-            "failed",
-            error=message,
-            only_once=True,
-            after="mpv_load",
-        )
-        self.player_spinner.stop()
-        self.player_status.set_label(f"Playback failed: {message}")
-        self.player_status_box.set_visible(True)
-        self.toast_overlay.add_toast(Adw.Toast(title=f"Playback failed: {message}"))
+    def _cancel_playback_timeout(self) -> None:
+        if self.playback_timeout:
+            GLib.source_remove(self.playback_timeout)
+            self.playback_timeout = 0
 
-    def _retry_failed_fast_path(self, message: str) -> bool:
-        folded_message = message.casefold()
-        stream_failure = any(
-            fragment in folded_message
-            for fragment in (
-                "loading failed",
-                "no audio or video data",
-                "no streams were selected",
-                "failed to recognize file format",
-            )
+    def _watch_youtube_start(self, request_id: int) -> None:
+        self._cancel_playback_timeout()
+        self.playback_timeout = GLib.timeout_add_seconds(12, self._slow_youtube, request_id)
+
+    def _slow_youtube(self, request_id: int) -> bool:
+        if request_id != self.playback_request:
+            return GLib.SOURCE_REMOVE
+        self.playback_timeout = 0
+        self.player_status.set_label("Still waiting for the video…")
+        self.web_play_button.set_visible(True)
+        if self._can_switch_to_web():
+            self._open_web_player()
+        return GLib.SOURCE_REMOVE
+
+    def _can_switch_to_web(self) -> bool:
+        return bool(
+            self.current_item and self.current_item.source == "youtube"
+            and self._visible_page_name() == "player"
+            and not self._synctube_active()
+            and not self.web_player
         )
-        if (
-            not stream_failure
-            or not self.current_item
-            or self.current_item.source != "youtube"
-            or (
-                self.playback_fast_path_item_id != self.current_item.id
-                and self.playback_race_item_id != self.current_item.id
-            )
-        ):
-            return False
+
+    def _open_web_player(self, *_args) -> None:
         item = self.current_item
+        if not item or item.source != "youtube":
+            return
+        if self.web_player:
+            self.web_player.present()
+            return
+        from tubefin.youtube_playback import YouTubePlayer
+
+        self._cancel_playback_timeout()
+        self._mark_playback_load(
+            self.playback_request, "web_player", fallback="YouTube watch page"
+        )
+        # Supersede any slow worker before it can start a second audio stream.
+        self.playback_request += 1
+        if self.mpv_player:
+            self.mpv_player.stop()
+        self.player_spinner.stop()
+        self.player_status.set_label("Opened in the YouTube player")
+        self.player_status_box.set_visible(True)
+        self.web_play_button.set_visible(True)
+        self.web_player = YouTubePlayer(self, item, self.last_playback_position)
+        if self._player_is_fullscreen():
+            self._toggle_fullscreen()
+        self.web_player.connect("close-request", self._web_player_closed)
+        self.web_player.present()
+
+    def _web_player_closed(self, window) -> bool:
+        if window is self.web_player:
+            self.web_player = None
+            self.player_status.set_label("YouTube player closed")
+        return False
+
+    def _retry_youtube_stream(self, message: str) -> bool:
+        item = self.current_item
+        if not item or item.source != "youtube" or not self.mpv_player:
+            return False
+        if self.mpv_player.default_quality_label == "Local download":
+            return False
         request_id = self.playback_request
         if self.playback_race_item_id == item.id:
             failed_route = self.playback_race_winner or "mpv direct"
@@ -8948,33 +8986,55 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 self.player_status_box.set_visible(True)
                 self.player_spinner.start()
                 return True
-            with self.resolved_stream_lock:
-                cached = self.resolved_stream_cache.get(f"youtube:{item.id}")
-            if cached:
-                self._reliable_fallback_ready(item, cached[1], request_id)
-                return True
+            self.playback_race_item_id = ""
+        if self.playback_retry_item_id == item.id:
             return False
-        if self.playback_fast_retry_item_id == item.id:
-            return False
-        self.playback_fast_retry_item_id = item.id
-        self.player_status.set_label("Fast stream failed. Retrying with full resolver…")
+        self.playback_retry_item_id = item.id
+        with self.resolved_stream_lock:
+            self.resolved_stream_cache.pop(f"youtube:{item.id}", None)
+        position = self.last_playback_position
+        self._mark_playback_load(request_id, "fallback_start", fallback=message)
+        self.player_status.set_label("Refreshing the video stream…")
         self.player_status_box.set_visible(True)
         self.player_spinner.start()
-        self._mark_playback_load(
-            request_id,
-            "fallback_start",
-            fallback=f"fast stream rejected by mpv: {message}",
-        )
-        with self.resolved_stream_lock:
-            self.resolved_stream_cache.pop(f"{item.source}:{item.id}", None)
+        self._watch_youtube_start(request_id)
+
+        def ready(stream):
+            if request_id != self.playback_request:
+                return GLib.SOURCE_REMOVE
+            if position > 0 and self.mpv_player:
+                self.mpv_player.pending_seek = position
+            return self._reliable_fallback_ready(item, stream, request_id)
+
         run_async(
             lambda: self.youtube.resolve(item),
-            lambda stream: self._reliable_fallback_ready(
-                item, stream, request_id
-            ),
+            ready,
             lambda error: self._playback_error(error, request_id),
         )
         return True
+
+    def _mpv_error(self, message: str) -> None:
+        if self.web_player or not self.current_item:
+            return
+        if message == "Could not load the selected audio track.":
+            self.toast_overlay.add_toast(Adw.Toast(title=message))
+            return
+        if self._retry_youtube_stream(message):
+            return
+        if self.current_item.source == "youtube":
+            self._playback_error(ServiceError(message), self.playback_request)
+            return
+        self._mark_playback_load(
+            self.playback_request,
+            "failed",
+            error=message,
+            only_once=True,
+            after="mpv_load",
+        )
+        self.player_spinner.stop()
+        self.player_status.set_label(f"Playback failed: {message}")
+        self.player_status_box.set_visible(True)
+        self.toast_overlay.add_toast(Adw.Toast(title=f"Playback failed: {message}"))
 
     def _reliable_fallback_ready(
         self,
@@ -9576,6 +9636,17 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 self.resolved_stream_cache.pop(
                     f"{self.current_item.source}:{self.current_item.id}", None
                 )
+        self._cancel_playback_timeout()
+        if self.current_item and self.current_item.source == "youtube":
+            # Never log signed URLs, cookies, or raw extractor output.
+            logging.getLogger(__name__).warning(
+                "Native YouTube playback failed for %s (%s)",
+                self.current_item.id, type(error).__name__,
+            )
+            self.web_play_button.set_visible(True)
+            if not isinstance(error, ContentUnavailableError) and self._can_switch_to_web():
+                self._open_web_player()
+                return GLib.SOURCE_REMOVE
         self.player_spinner.stop()
         self.player_status.set_label(str(error))
         self.player_status_box.set_visible(True)
@@ -9768,6 +9839,10 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self._clear_queued_search_results()
 
     def _detach_playback(self) -> None:
+        self._cancel_playback_timeout()
+        self.web_play_button.set_visible(False)
+        if self.web_player:
+            self.web_player.close()
         self.video_menu.popdown()
         self.player_collapse.cancel()
         if self.current_item and self.current_item.source == "jellyfin":
@@ -9786,8 +9861,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         self.played_cache_buffered = None
         self.played_cache_request_item_id = ""
         self.playback_enrichment_item_id = ""
-        self.playback_fast_path_item_id = ""
-        self.playback_fast_retry_item_id = ""
+        self.playback_retry_item_id = ""
         self.playback_race_item_id = ""
         self.playback_race_winner = ""
         self.playback_race_pending.clear()
@@ -11956,11 +12030,12 @@ class TubeFinWindow(Adw.ApplicationWindow):
     def _sign_out_youtube(self) -> None:
         gi.require_version("WebKit", "6.0")
         from gi.repository import WebKit
-        root = self.config.directory / "youtube-session"
-        session = getattr(self, "youtube_network_session", None)
-        if session is None:
-            session = WebKit.NetworkSession.new(str(root), str(root / "cache"))
-            self.youtube_network_session = session
+
+        from tubefin.youtube_login import youtube_session
+
+        if self.web_player:
+            self.web_player.close()
+        session = youtube_session(self, self.youtube.cookie_file)
         manager = session.get_website_data_manager()
 
         def cleared(source, result) -> None:

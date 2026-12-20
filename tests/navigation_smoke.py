@@ -269,6 +269,54 @@ def check_channel():
     print("CHANNEL_DETAILS_AUTOFILL_SCROLL_RETRY_AND_SUBSCRIPTIONS_PASS", flush=True)
 
 
+def check_youtube_recovery():
+    from tubefin.models import Availability, ResolvedStream
+    from tubefin.services import ContentUnavailableError, ServiceError
+    from tubefin.youtube_playback import watch_url
+
+    item = MediaItem("NbfLDjUsPhM", "Video", source="youtube")
+    assert watch_url(item.id, 38.8).endswith("v=NbfLDjUsPhM&t=38s")
+    with patch("tubefin.application.run_async") as jobs:
+        w._begin_playback(item)
+        request = w.playback_request
+        spin()
+        assert w.player_status.get_mapped() and w.playback_timeout
+        w._playback_error(ServiceError("stale"), request - 1)
+        assert not w.web_player
+        w._playback_error(ContentUnavailableError("Private", Availability.PRIVATE), request)
+        assert not w.web_player and w.web_play_button.get_visible()
+        assert not w.playback_timeout
+        w._begin_playback(item)
+        w.last_playback_position = 38.8
+        w._mpv_error("loading failed")
+        assert w.playback_retry_item_id == item.id
+        on_ready = jobs.call_args.args[1]
+        with patch.object(w.mpv_player, "load") as load:
+            on_ready(ResolvedStream("https://example.test/video"))
+            assert load.call_count == 1 and w.mpv_player.pending_seek == 38.8
+            w._mpv_ready()
+            assert not w.playback_timeout
+            request = w.playback_request
+            w._mpv_error("loading failed")
+            assert w.web_player and w.web_player.url.endswith("&t=38s")
+            assert w.playback_request != request
+            on_ready(ResolvedStream("https://example.test/late"))
+            assert load.call_count == 1
+            w._stop_playback()
+            assert not w.web_player and not w.playback_timeout
+        w._begin_playback(item)
+        request = w.playback_request
+        w._cancel_playback_timeout()
+        w._slow_youtube(request)
+        assert w.web_player and w.web_player.pending
+        w._begin_playback(item)
+        assert not w.web_player
+        w._slow_youtube(request)
+        assert not w.web_player and w.playback_timeout
+        w._stop_playback()
+    print("YOUTUBE_RECOVERY_RETRY_SEEK_TIMEOUT_STALE_CALLBACK_PASS", flush=True)
+
+
 def check_player():
     link = "https://www.youtube.com/watch?v=clip&list=PLdemo&t=2s"
     w.current_item = MediaItem("clip", "Clip", source="youtube", payload={"webpage_url": link})
@@ -427,6 +475,7 @@ try:
         check_tuner()
         check_channel()
         check_shared_grid()
+        check_youtube_recovery()
         check_player()
         check_queue()
         assert max(delays) < 0.4, delays

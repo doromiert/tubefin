@@ -53,12 +53,11 @@ def save_cookies(cookies: list, destination: Path) -> bool:
     return True
 
 
-def create_login(parent, destination: Path, on_connected):
-    # Lazy import keeps WebKit initialization off the cold application startup.
+def youtube_session(parent, destination: Path):
     import gi
 
     gi.require_version("WebKit", "6.0")
-    from gi.repository import Adw, GLib, Gtk, WebKit
+    from gi.repository import WebKit
 
     root = destination.parent / "youtube-session"
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -66,10 +65,21 @@ def create_login(parent, destination: Path, on_connected):
     if session is None:
         session = WebKit.NetworkSession.new(str(root), str(root / "cache"))
         parent.youtube_network_session = session
+        session.get_cookie_manager().set_persistent_storage(
+            str(root / "cookies.sqlite"), WebKit.CookiePersistentStorage.SQLITE
+        )
+    return session
+
+
+def create_login(parent, destination: Path, on_connected):
+    # Lazy import keeps WebKit initialization off the cold application startup.
+    import gi
+
+    gi.require_version("WebKit", "6.0")
+    from gi.repository import Adw, GLib, Gtk, WebKit
+
+    session = youtube_session(parent, destination)
     manager = session.get_cookie_manager()
-    manager.set_persistent_storage(
-        str(root / "cookies.sqlite"), WebKit.CookiePersistentStorage.SQLITE
-    )
     window = Adw.Window(transient_for=parent, modal=True, title="YouTube Sign In")
     window.set_default_size(640, 760)
     toolbar = Adw.ToolbarView()

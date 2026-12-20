@@ -44,6 +44,10 @@ class ServiceError(RuntimeError):
     pass
 
 
+class NoPlayableStreamError(ServiceError):
+    """The extractor returned metadata but no working audio/video combination."""
+
+
 class ContentUnavailableError(ServiceError):
     def __init__(self, message: str, availability: Availability) -> None:
         super().__init__(message)
@@ -1768,9 +1772,28 @@ class YouTubeService:
             float(candidate.get("language_preference") or 0),
             float(candidate.get("abr") or candidate.get("tbr") or 0),
         ), reverse=True)
-        audio = next((candidate for candidate in audio_formats if self._youtube_stream_responds(
-            str(candidate["url"]), self._youtube_stream_headers(candidate, data)
-        )), None)
+        # Probe in preference order, with bounded parallelism. A failed
+        # default audio track must not stall every muxed fallback behind it.
+        rejected = set()
+
+        def first_working(candidates):
+            for offset in range(0, len(candidates), 4):
+                batch = candidates[offset:offset + 4]
+                with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                    valid = list(pool.map(lambda value: self._youtube_stream_responds(
+                        str(value["url"]), self._youtube_stream_headers(value, data)
+                    ), batch))
+                winner = None
+                for candidate, works in zip(batch, valid, strict=True):
+                    if not works:
+                        rejected.add(candidate["url"])
+                    elif winner is None:
+                        winner = candidate
+                if winner is not None:
+                    return winner
+            return None
+
+        audio = first_working(audio_formats)
         video_formats = [
             candidate for candidate in formats
             if candidate.get("url") and candidate.get("vcodec") not in {None, "none"}
@@ -1797,22 +1820,9 @@ class YouTubeService:
             smallest = min(int(value.get("height") or 0) for value in video_formats)
             eligible = [value for value in video_formats
                         if int(value.get("height") or 0) == smallest]
-        chosen_stream = None
-        # A muxed legacy URL can be dead while adaptive video/audio still work.
-        # Validate alternatives in quality order; a faster low-quality probe must not win.
-        for offset in range(0, len(eligible), 4):
-            batch = eligible[offset:offset + 4]
-            with ThreadPoolExecutor(max_workers=len(batch)) as pool:
-                valid = list(pool.map(lambda value: self._youtube_stream_responds(
-                    str(value["url"]), self._youtube_stream_headers(value, data)
-                ), batch))
-            chosen_stream = next(
-                (value for value, works in zip(batch, valid, strict=True) if works), None
-            )
-            if chosen_stream is not None:
-                break
+        chosen_stream = first_working(eligible)
         if chosen_stream is None:
-            raise ServiceError(
+            raise NoPlayableStreamError(
                 "YouTube returned no playable video stream. Try refreshing the video."
             )
         stream_url = str(chosen_stream["url"])
@@ -1831,6 +1841,8 @@ class YouTubeService:
         variants: list[StreamVariant] = []
         seen_qualities: set[str] = set()
         for candidate in video_formats:
+            if candidate["url"] in rejected:
+                continue
             if not candidate.get("height") and not data.get("is_live"):
                 continue
             label = quality_label(candidate)

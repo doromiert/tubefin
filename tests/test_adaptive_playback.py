@@ -86,6 +86,17 @@ class AdaptivePlaybackTests(unittest.TestCase):
         service._youtube_stream_responds = lambda url, _headers: url != "dead-mux"
         return service.resolve(MediaItem("test", "Test", source="youtube"))
 
+    def test_rejected_format_does_not_replace_working_quality(self):
+        service = YouTubeService()
+        service._run = Mock(return_value={"formats": [
+            {"url": url, "height": 720, "vcodec": "avc1", "acodec": "aac"}
+            for url in ("rejected", "working")
+        ]})
+        service._youtube_stream_responds = lambda url, _headers: url == "working"
+        stream = service.resolve(MediaItem("test", "Test", source="youtube"))
+        self.assertEqual(stream.url, "working")
+        self.assertEqual([v.url for v in stream.variants], ["working"])
+
     def test_screen_default_preserves_all_manual_qualities(self):
         for screen_height, expected in (
             (1080, 1080),
