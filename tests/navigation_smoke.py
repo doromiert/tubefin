@@ -300,6 +300,13 @@ def check_youtube_recovery():
             w._mpv_error("loading failed")
             assert w.web_player and w.web_player.url.endswith("&t=38s")
             assert w.playback_request != request
+            assert w.player_engines.get_visible_child() == w.web_player
+            assert w.fallback_badge.get_visible() and not w.mpv_player.controls.get_visible()
+            assert w.web_player.get_root() == w
+            w._set_visible_page("browse-category")
+            assert not w.fallback_badge.get_visible()
+            w._show_player()
+            assert w.fallback_badge.get_visible()
             on_ready(ResolvedStream("https://example.test/late"))
             assert load.call_count == 1
             w._stop_playback()
@@ -307,10 +314,16 @@ def check_youtube_recovery():
         w._begin_playback(item)
         request = w.playback_request
         w._cancel_playback_timeout()
-        w._slow_youtube(request)
+        with patch.object(w, "_player_is_fullscreen", return_value=True), patch.object(
+            w, "_toggle_fullscreen"
+        ) as toggle:
+            w._slow_youtube(request)
+            toggle.assert_not_called()
         assert w.web_player and w.web_player.pending
         w._begin_playback(item)
         assert not w.web_player
+        assert w.player_engines.get_visible_child_name() == "native"
+        assert not w.fallback_badge.get_visible() and w.mpv_player.controls.get_visible()
         w._slow_youtube(request)
         assert not w.web_player and w.playback_timeout
         w._stop_playback()

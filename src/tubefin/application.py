@@ -2054,6 +2054,12 @@ class TubeFinWindow(Adw.ApplicationWindow):
         back = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Back")
         back.connect("clicked", lambda *_: self._leave_player())
         self.header.pack_start(back)
+        self.fallback_badge = Gtk.Label(
+            label="Fallback", visible=False, valign=Gtk.Align.CENTER,
+            css_classes=["caption-heading", "fallback-badge"],
+            tooltip_text="Using YouTube’s web player",
+        )
+        self.header.pack_start(self.fallback_badge)
         self.player_heading = Gtk.Label()
         self.player_heading.add_css_class("heading")
         self.player_heading.set_ellipsize(Pango.EllipsizeMode.END)
@@ -2211,8 +2217,11 @@ class TubeFinWindow(Adw.ApplicationWindow):
         player_status_box.append(self.web_play_button)
         stage.add_overlay(player_status_box)
         self.player_status_box = player_status_box
+        self.player_engines = Gtk.Stack(hhomogeneous=False, vhomogeneous=False)
+        self.player_engines.add_named(stage, "native")
         self.player_video_frame = Gtk.AspectFrame(
-            ratio=16 / 9, obey_child=False, hexpand=True, height_request=360, child=stage
+            ratio=16 / 9, obey_child=False, hexpand=True, height_request=360,
+            child=self.player_engines,
         )
         playback.append(self.player_video_frame)
         # Keep the document at the same scroll position when the bar is pinned.
@@ -2541,7 +2550,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
     def _close_player_sidebar(self) -> None:
         self.navigation.unselect_all()
         if self.mpv_player:
-            self.mpv_player.grab_focus()
+            (self.web_player or self.mpv_player).grab_focus()
         if self.player_comments_panel.get_visible():
             self.player_comments_button.set_active(False)
         elif self.player_live_chat_panel.get_visible():
@@ -8931,7 +8940,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if not item or item.source != "youtube":
             return
         if self.web_player:
-            self.web_player.present()
+            self.web_player.grab_focus()
             return
         from tubefin.youtube_playback import YouTubePlayer
 
@@ -8944,20 +8953,25 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if self.mpv_player:
             self.mpv_player.stop()
         self.player_spinner.stop()
-        self.player_status.set_label("Opened in the YouTube player")
-        self.player_status_box.set_visible(True)
-        self.web_play_button.set_visible(True)
+        self.player_status_box.set_visible(False)
+        self.web_play_button.set_visible(False)
         self.web_player = YouTubePlayer(self, item, self.last_playback_position)
-        if self._player_is_fullscreen():
-            self._toggle_fullscreen()
-        self.web_player.connect("close-request", self._web_player_closed)
-        self.web_player.present()
+        self.player_engines.add_named(self.web_player, "youtube")
+        self.player_engines.set_visible_child(self.web_player)
+        self.fallback_badge.set_visible(self.player_expanded)
+        self.player_scroller.get_vadjustment().set_value(0)
+        self._set_player_controls_sticky(False)
 
-    def _web_player_closed(self, window) -> bool:
-        if window is self.web_player:
-            self.web_player = None
-            self.player_status.set_label("YouTube player closed")
-        return False
+    def _close_web_player(self):
+        player, self.web_player = self.web_player, None
+        if not player:
+            return
+        player.close()
+        self.player_engines.set_visible_child_name("native")
+        self.player_engines.remove(player)
+        self.fallback_badge.set_visible(False)
+        self.mpv_player.controls.set_visible(True)
+        self._player_scroll_changed(self.player_scroller.get_vadjustment())
 
     def _retry_youtube_stream(self, message: str) -> bool:
         item = self.current_item
@@ -9327,6 +9341,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
         )
 
     def _mini_play_pause(self) -> None:
+        if self.web_player:
+            self.web_player.toggle_pause()
+            return
         if self.current_item and self.mpv_player:
             self.mpv_player.toggle_pause()
             return
@@ -9676,7 +9693,9 @@ class TubeFinWindow(Adw.ApplicationWindow):
             return
         controls = self.mpv_player.controls
         fullscreen = self.mpv_player.fullscreen_mode
-        sticky = sticky and not fullscreen
+        sticky = sticky and not fullscreen and not self.web_player
+        if self.web_player:
+            controls.set_visible(False)
         destination = (
             self.mpv_player.playback_overlay if fullscreen
             else self.player_controls_host if sticky else self.player_playback_row
@@ -9841,8 +9860,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
     def _detach_playback(self) -> None:
         self._cancel_playback_timeout()
         self.web_play_button.set_visible(False)
-        if self.web_player:
-            self.web_player.close()
+        self._close_web_player()
         self.video_menu.popdown()
         self.player_collapse.cancel()
         if self.current_item and self.current_item.source == "jellyfin":
@@ -9964,6 +9982,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         player = name == "player"
         self.player_page_active = player
         self.player_expanded = player
+        self.fallback_badge.set_visible(player and self.web_player is not None)
         if player:
             self.header_background.add_css_class("player-header-background")
         else:
@@ -12033,8 +12052,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
 
         from tubefin.youtube_login import youtube_session
 
-        if self.web_player:
-            self.web_player.close()
+        self._close_web_player()
         session = youtube_session(self, self.youtube.cookie_file)
         manager = session.get_website_data_manager()
 
@@ -12260,7 +12278,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
         if focus is not None and focus.get_root() is self and focus.get_mapped():
             return
         if self._visible_page_name() == "player" and self.mpv_player:
-            self.mpv_player.grab_focus()
+            (self.web_player or self.mpv_player).grab_focus()
         else:
             self.navigation.grab_focus()
 
@@ -12318,7 +12336,7 @@ class TubeFinWindow(Adw.ApplicationWindow):
                     and page == "player"
                     and self.mpv_player
                 ):
-                    self.mpv_player.grab_focus()
+                    (self.web_player or self.mpv_player).grab_focus()
                     return True
                 return False
             focused = focused.get_parent()
@@ -12334,6 +12352,14 @@ class TubeFinWindow(Adw.ApplicationWindow):
                 return True
             self._leave_player()
             return True
+        if page == "player" and self.web_player:
+            if keyval in (Gdk.KEY_f, Gdk.KEY_F) and not modifiers:
+                self._toggle_fullscreen()
+                return True
+            if keyval == Gdk.KEY_space and not modifiers:
+                self.web_player.toggle_pause()
+                return True
+            return False
         if page == "player" and self.mpv_player:
             if (keyval == Gdk.KEY_Menu and not modifiers) or (
                 keyval == Gdk.KEY_F10 and modifiers == Gdk.ModifierType.SHIFT_MASK

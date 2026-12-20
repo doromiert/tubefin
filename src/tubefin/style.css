@@ -659,3 +659,10 @@ textview.comment-entry text {
 .error {
   color: @error_color;
 }
+
+.fallback-badge {
+  color: var(--accent-color);
+  background-color: alpha(var(--accent-bg-color), 0.18);
+  border-radius: 999px;
+  padding: 3px 9px;
+}
