@@ -1804,12 +1804,19 @@ class YouTubeService:
             video_formats.append(data)
 
         def rank(candidate: dict[str, Any]) -> tuple:
+            # YouTube HLS can offer a muxed playlist per language at each
+            # resolution. Only video-only formats use the separate audio.
+            video_only = candidate.get("acodec") in {None, "none"}
+            soundtrack = audio if video_only and audio else candidate
+            audio_rank = original_audio_rank(soundtrack)
             return (
+                audio_rank >= 2,
                 int(candidate.get("height") or 0),
+                audio_rank,
                 str(candidate.get("dynamic_range") or "SDR") not in {"SDR", ""},
                 float(candidate.get("fps") or 0),
                 bool(candidate.get("_tubefin_public")),
-                candidate.get("acodec") in {None, "none"},
+                video_only,
                 float(candidate.get("tbr") or 0),
             )
 

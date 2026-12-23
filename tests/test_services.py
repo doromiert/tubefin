@@ -511,6 +511,43 @@ class YouTubeServiceTests(unittest.TestCase):
         self.assertEqual(item.subtitle, "12K subscribers · 42 videos")
         self.assertEqual(item.payload["channel_url"], "https://www.youtube.com/@creator")
 
+    def test_resolve_prefers_original_muxed_audio_over_higher_bitrate_dub(self) -> None:
+        service = YouTubeService()
+        item = MediaItem("JBzzhnbSNDU", "Video", source="youtube")
+        formats = [
+            {"url": "audio", "vcodec": "none", "acodec": "opus",
+             "language": "en-US", "format_note": "English original"},
+        ]
+        for height in (1080, 720):
+            mux = {"height": height, "vcodec": "avc1", "acodec": "mp4a"}
+            formats.extend([
+                dict(mux, url=f"fr-{height}", language="fr-FR", tbr=5000),
+                dict(mux, url=f"en-{height}", language="en-US", tbr=4500),
+            ])
+        service._playback_data = Mock(return_value={"formats": formats})
+        service._youtube_stream_responds = lambda url, _: url != "audio"
+
+        stream = service.resolve(item)
+
+        self.assertEqual(stream.url, "en-1080")
+        self.assertEqual([v.url for v in stream.variants], ["en-1080", "en-720"])
+        self.assertFalse(stream.audio_url)
+
+    def test_resolve_ranks_video_only_with_its_actual_audio_language(self) -> None:
+        service = YouTubeService()
+        item = MediaItem("video", "Video", source="youtube")
+        service._playback_data = Mock(return_value={"language": "ja", "formats": [
+            {"url": "dub", "height": 1080, "vcodec": "avc1", "acodec": "mp4a",
+             "language": "fr", "_tubefin_public": True},
+            {"url": "video", "height": 1080, "vcodec": "avc1", "acodec": "none"},
+            {"url": "audio", "vcodec": "none", "acodec": "opus", "language": "ja"},
+        ]})
+        service._youtube_stream_responds = Mock(return_value=True)
+
+        stream = service.resolve(item)
+
+        self.assertEqual((stream.url, stream.audio_url), ("video", "audio"))
+
     def test_resolve_exposes_quality_and_caption_choices(self) -> None:
         service = YouTubeService()
         item = service._item({"id": "abc123", "title": "Video"})
